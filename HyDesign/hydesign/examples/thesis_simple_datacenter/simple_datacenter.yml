@@ -160,7 +160,7 @@ joint_value_scale_factor: 1.0
 hpp_sizing_time_limit_seconds: 3600
 hpp_sizing_max_unique_evaluations: null # Optional equal-evaluation comparison cap, e.g. 216
 hpp_sizing_site: Denmark_good_solar
-hpp_sizing_output_dir: ./hpp_sizing_runs
+hpp_sizing_output_dir: optimization/hpp_sizing_runs  # Relative to outer results/, independent of cwd.
 optimization_method: feasibility_aware # Or native_ego for the unchanged baseline search
 # Shared sampling, iteration, parallelism and random-seed settings.
 n_procs: 2

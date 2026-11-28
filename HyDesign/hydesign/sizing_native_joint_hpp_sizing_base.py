@@ -3,6 +3,7 @@
 Search and dispatch are unchanged. The supervisor reuses baseline process
 control and physical validation; recovery ranks completed candidates by value.
 """
+from hydesign.thesis_paths import output_directory
 from copy import deepcopy
 from collections import Counter
 import csv
@@ -263,7 +264,7 @@ def run_native_joint_hpp_sizing(config_path, overrides=None):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_sizing_base import IT_NAME, write_json_atomic
     start = time.monotonic()
     config = prepare_configuration(config_path, overrides)
-    run_dir = Path(config["hpp_sizing_output_dir"]).resolve() / (
+    run_dir = output_directory(config["hpp_sizing_output_dir"]).resolve() / (
         datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8] + "_joint_hpp_sizing_base")
     (run_dir / "evaluations").mkdir(parents=True)
     inputs = physical_inputs(config_path, config, run_dir)

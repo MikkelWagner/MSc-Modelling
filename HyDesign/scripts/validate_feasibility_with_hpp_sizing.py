@@ -1,4 +1,5 @@
 """Short integration comparison. Explicitly never runs the 600-second benchmark."""
+from hydesign.thesis_paths import results_path
 import contextlib
 import io
 import json
@@ -24,7 +25,7 @@ CONFIG = ROOT/'hydesign/examples/thesis_simple_datacenter/simple_datacenter.yml'
 def main():
     settings = dict(hpp_sizing_time_limit_seconds=90, ems_time_limit_seconds=5,
                     n_doe=6, max_iter=2, npred=1000, n_procs=1, n_seed=0,
-                    hpp_sizing_output_dir=str(ROOT/'hpp_sizing_runs'))
+                    hpp_sizing_output_dir=str(results_path('optimization/hpp_sizing_runs')))
     report = {'purpose': 'short workflow test; not a convergence benchmark', 'overrides': settings, 'runs': {}}
     results = {}
     reliability_target = read_configuration(CONFIG)['reliability_target']
@@ -76,7 +77,7 @@ def main():
             max_hourly_differences=max_difference, economic_fields=len(model.economics), metric_fields=len(model.metrics))
     finally:
         model.prob.cleanup()
-    path = ROOT/'docs/benchmarks/feasibility_validation_with_hpp_sizing.json'
+    path = results_path('sensitivity/benchmarks/feasibility_validation_with_hpp_sizing.json')
     json_write(path, report)
     print('Validation report:', path, flush=True)
 

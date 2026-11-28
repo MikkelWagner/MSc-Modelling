@@ -1,4 +1,5 @@
 """Short real-process timeout tests; no EGO/CPLEX optimization in this suite."""
+from hydesign.thesis_paths import results_path
 import hashlib
 import json
 import os
@@ -39,7 +40,7 @@ def _child(mode,gate,directory):
 
 class TimeoutTests(unittest.TestCase):
     def setUp(self):
-        parent=runner.ROOT/'hpp_sizing_runs/timeout_checks_graded_max_reliability'
+        parent=runner.results_path('optimization/hpp_sizing_runs/timeout_checks_graded_max_reliability')
         parent.mkdir(exist_ok=True)
         self.directory=(parent/uuid4().hex).resolve()
         self.directory.mkdir()

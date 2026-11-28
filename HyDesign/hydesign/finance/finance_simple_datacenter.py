@@ -6,6 +6,7 @@ and end-of-year operating cash flows. Replacement purchases at year y serve
 years y+1 onward. No purchase occurs at the terminal project boundary.
 """
 
+from hydesign.thesis_paths import results_path, resolve_result_path
 from copy import deepcopy
 import hashlib
 import json
@@ -308,7 +309,7 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     best, old_config = saved["best"], saved["configuration"]
     if not best:
         raise ValueError("Saved run has no validated best design")
-    archive = _output_path(best["dispatch_path"])
+    archive = _output_path(resolve_result_path(best["dispatch_path"], result_path.parent))
     if not archive.exists():
         archive = _output_path(result_path.parent / "evaluations" / archive.name)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != best["dispatch_sha256"]:
@@ -379,7 +380,7 @@ def validate_saved_assembly_finance(case, config_path):
 
     result_path = _output_path(case['saved_result'])
     best = json.loads(result_path.read_text(encoding='utf8'))['best']
-    path = _output_path(best['dispatch_path'])
+    path = _output_path(resolve_result_path(best['dispatch_path'], result_path.parent))
     if not path.exists():
         path = result_path.parent / 'evaluations' / path.name
     with np.load(path, allow_pickle=False) as archive:
@@ -399,7 +400,7 @@ def validate_saved_assembly_finance(case, config_path):
                 hourly['charge_mw'], hourly['discharge_mw'], hourly['served_firm_it_mw'],
                 hourly['unserved_firm_it_mw'], hourly['unserved_facility_mw'], best['solver_status'])
 
-    directory = _output_path(ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing'/(
+    directory = _output_path(results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')/(
         'finance_validation_' + datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_') + uuid4().hex[:8]))
     directory.mkdir(parents=True)
     model = hpp_model_simple_datacenter_joint_hpp_dc_sizing(

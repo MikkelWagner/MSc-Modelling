@@ -6,6 +6,7 @@ surrogates and dispatch. Process cleanup and independent final validation have
 separate timings. Windows requires pywin32 (present in hydesign_clean).
 """
 
+from hydesign.thesis_paths import output_directory, resolve_result_path
 from copy import deepcopy
 import csv
 from datetime import datetime, timezone
@@ -52,7 +53,7 @@ def read_configuration(path):
 
 def _output_path(path):
     """Allow nested experiment checkpoints beyond Windows' legacy 260-character limit."""
-    path = Path(path).resolve()
+    path = resolve_result_path(path).resolve()
     value = str(path)
     if os.name == "nt" and len(value) > 180 and not value.startswith("\\\\?\\"):
         value = "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
@@ -66,6 +67,7 @@ def prepare_configuration(config_path, overrides=None):
     )
     config = read_configuration(config_path)
     config.update(deepcopy(overrides or {}))
+    config["hpp_sizing_output_dir"] = str(output_directory(config.get("hpp_sizing_output_dir")))
     objective = config.setdefault("hpp_sizing_objective", COST_OBJECTIVE)
     objective_bound(config, 1.0, objective)  # Validate the objective before spawning workers.
     limit = config.get("hpp_sizing_time_limit_seconds")
@@ -382,7 +384,7 @@ def run_native_hpp_sizing(config_path, overrides=None):
     """Notebook entry point: configure, supervise native EGO, recover and validate."""
     from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_base import write_json_atomic
     config = prepare_configuration(config_path, overrides)
-    run_dir = _output_path(Path(config["hpp_sizing_output_dir"]) / (
+    run_dir = _output_path(output_directory(config["hpp_sizing_output_dir"]) / (
         datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8] + "_hpp_sizing_base"))
     (run_dir / "evaluations").mkdir(parents=True)
     inputs = physical_inputs(config_path, config, run_dir)
@@ -506,11 +508,12 @@ def _frontier_report(experiment_dir, report_dir=None):
 
 def load_lcoe_reliability_experiment(experiment_dir, save_figures=False):
     """Rebuild from saved JSON only. Optional exports use a NEW reports folder."""
+    experiment_dir = resolve_result_path(experiment_dir)
     report_dir = None
     if save_figures:
-        report_dir = _output_path(Path(experiment_dir) / (
+        report_dir = _output_path(output_directory(experiment_dir) / (
             datetime.now(timezone.utc).strftime("reports_%Y%m%d_%H%M%SZ_") + uuid4().hex[:8]))
-        report_dir.mkdir(exist_ok=False)
+        report_dir.mkdir(parents=True, exist_ok=False)
     table, fig = _frontier_report(experiment_dir, report_dir)
     if report_dir is not None:
         print("Regenerated reports:", report_dir)
@@ -543,7 +546,7 @@ def run_lcoe_reliability_experiment(config_path, overrides, reliability_targets,
         cases.append({"reliability_target": target, "folder": "reliability_" + label})
     if not cases or len({c["folder"] for c in cases}) != len(cases):
         raise ValueError("Provide nonempty distinct targets (at least 0.001 percentage point apart)")
-    directory = _output_path(Path(output_dir) / (
+    directory = _output_path(output_directory(output_dir) / (
         datetime.now(timezone.utc).strftime("experiment_%Y%m%d_%H%M%SZ_") + uuid4().hex[:8]))
     directory.mkdir(parents=True, exist_ok=False)
     physical = physical_inputs(config_path, config, directory)

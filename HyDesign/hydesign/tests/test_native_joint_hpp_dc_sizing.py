@@ -1,4 +1,5 @@
 """Joint objective/recovery tests; opt-in --integration and --smoke use CPLEX."""
+from hydesign.thesis_paths import results_path
 from copy import deepcopy
 import hashlib
 import json
@@ -35,7 +36,7 @@ class JointTests(unittest.TestCase):
         self.cfg=configuration()
         # Ranking fixtures must not depend on the user's current YAML revenue scenario.
         self.cfg['datacenter_firm_revenue_per_mwh_it']=4000
-        self.parent=(runner.ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing').resolve()
+        self.parent=(runner.results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')).resolve()
         self.directory=self.parent/('test_'+uuid4().hex)
         self.directory.mkdir(parents=True)
         def cleanup():
@@ -706,7 +707,7 @@ class JointTests(unittest.TestCase):
 def integration():
     """Real 8760-hour parity and variable-demand checks, including reference battery."""
     cfg=configuration()
-    directory=runner._output_path(runner.ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing'/('validation_'+uuid4().hex[:8]))
+    directory=runner._output_path(runner.results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')/('validation_'+uuid4().hex[:8]))
     directory.mkdir(parents=True)
     inputs=runner.physical_inputs(CONFIG,cfg,directory)
     rows=[]

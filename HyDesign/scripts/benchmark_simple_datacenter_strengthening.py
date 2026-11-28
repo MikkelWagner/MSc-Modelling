@@ -6,6 +6,7 @@ The incumbent scalar is a caller-certified objective for these exact inputs,
 not a supplied solution; it is used ONLY by pruning variants C/F/G.
 """
 
+from hydesign.thesis_paths import output_directory
 import argparse
 import csv
 import hashlib
@@ -245,7 +246,7 @@ def main():
     args = parser.parse_args()
     if any(v in args.variants for v in ('C', 'F', 'G')) and args.incumbent_eur is None:
         parser.error('C/F/G require --incumbent-eur for the exact current case; no default certificate is assumed')
-    output = args.output.resolve()
+    output = output_directory(args.output).resolve()
     output.mkdir(parents=True, exist_ok=True)
     if (output / 'results.json').exists():
         parser.error('Choose a fresh output directory to preserve earlier benchmark evidence')

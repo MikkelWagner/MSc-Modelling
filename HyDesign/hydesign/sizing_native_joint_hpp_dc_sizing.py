@@ -4,6 +4,7 @@ Search, saved-dispatch recovery and plotting have separate contained deadlines.
 No search algorithm or EMS is implemented here. Saved results can be inspected
 and plotted without constructing a model or invoking CPLEX.
 """
+from hydesign.thesis_paths import results_path, output_directory, resolve_result_path
 from copy import deepcopy
 from datetime import datetime, timezone
 import csv
@@ -71,7 +72,7 @@ def prepare_configuration(config_path, overrides=None):
     if not isinstance(cfg['hpp_sizing_prevent_sleep'],bool):
         raise ValueError('hpp_sizing_prevent_sleep must be boolean')
     if not overrides or 'hpp_sizing_output_dir' not in overrides:
-        cfg['hpp_sizing_output_dir'] = str(ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing')
+        cfg['hpp_sizing_output_dir'] = str(results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing'))
     return cfg
 
 
@@ -153,7 +154,7 @@ def independently_validate(records,inputs,variables,run_dir):
                 lo,hi=var['limits'] if var['var_type']=='design' else (var['value'],var['value'])
                 if not lo-1e-9<=value<=hi+1e-9: raise ValueError('Saved design outside domain')
             if abs(d[3]-round(d[3]))>1e-9: raise ValueError('Noninteger turbine count')
-            path=Path(r['dispatch_path'])
+            path=resolve_result_path(r['dispatch_path'], run_dir)
             if hashlib.sha256(path.read_bytes()).hexdigest()!=r['dispatch_sha256']:
                 raise ValueError('Dispatch archive checksum mismatch')
             with np.load(path,allow_pickle=False) as archive:
@@ -318,7 +319,7 @@ def _run_phase(phase,request,cfg,directory):
 def run_native_joint_hpp_dc_sizing(config_path,overrides=None):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import write_json_atomic,economic_bounds
     cfg=prepare_configuration(config_path,overrides)
-    directory=_output_path(Path(cfg['hpp_sizing_output_dir'])/(
+    directory=_output_path(output_directory(cfg['hpp_sizing_output_dir'])/(
         datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]+'_joint_hpp_dc_sizing'))
     (directory/'evaluations').mkdir(parents=True)
     inputs=physical_inputs(config_path,cfg,directory)
@@ -432,7 +433,7 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind, re
     if it_batch and (any(v<=0 for v in rates) or len(set(rates))!=len(rates)):
         raise ValueError('Provide distinct, finite, strictly positive IT capacities in MW')
     base=deepcopy(overrides)
-    parent=base.get('hpp_sizing_output_dir',ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing')
+    parent=output_directory(base.get('hpp_sizing_output_dir',results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')))
     batch=_output_path(Path(parent)/(batch_kind+'_batch_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
     batch.mkdir(parents=True,exist_ok=False)
     write_json_atomic(batch/'configuration.json',dict(config_path=str(Path(config_path).resolve()),
@@ -633,7 +634,7 @@ def load_joint_it_scenarios(batch_directory, save_figures=False,
     """
     import numpy as np
     import pandas as pd
-    directory=_output_path(batch_directory)
+    directory=_output_path(resolve_result_path(batch_directory))
     manifest=json.loads((directory/'configuration.json').read_text(encoding='utf8'))
     if manifest.get('batch_kind')!='it_sensitivity':
         raise ValueError('Not an IT-capacity sensitivity batch')
@@ -657,8 +658,8 @@ def load_joint_it_scenarios(batch_directory, save_figures=False,
         [k for row in rows for k in row]+list(IT_SUMMARY_FIELDS))))
     if not save_figures: return summary
     import matplotlib.pyplot as plt
-    report=_output_path(directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
-    report.mkdir()
+    report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+    report.mkdir(parents=True)
     summary.to_csv(report/'summary.csv',index=False)
     references=(manifest.get('reporting',{}).get('historical_references',{})
                 if historical_references is None else historical_references)
@@ -726,12 +727,15 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
     evaluation-level validation; final summary values require final recovery.
     """
     import pandas as pd
-    directory=_output_path(batch_directory)
+    directory=_output_path(resolve_result_path(batch_directory))
     summary=pd.read_csv(directory/'summary.csv')
+    for column in ('run_directory','evaluations_csv'):
+        if column in summary:
+            summary[column]=summary[column].map(lambda p: str(resolve_result_path(p,directory)) if pd.notna(p) else p)
     if save_figures:
         import matplotlib.pyplot as plt
-        report=_output_path(directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
-        report.mkdir()
+        report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+        report.mkdir(parents=True)
         ordered=summary.sort_values('joint_penalty_epsilon')
         for name,column,label in (
             ('penalty_comparison','NPV_over_PV_CAPEX_system','Best recovered feasible NPV / discounted lifetime CAPEX [-]'),
@@ -746,7 +750,7 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
         for _,row in summary.iterrows():
             path=row.get('evaluations_csv')
             if pd.isna(path): continue
-            path=_output_path(path)
+            path=_output_path(resolve_result_path(path,directory))
             if not path.exists():
                 # Support moving the complete batch to another parent directory.
                 candidates=list(directory.glob('epsilon_'+f"{row.joint_penalty_epsilon:.12g}".replace('.','p')+'/*/evaluations.csv'))
@@ -771,13 +775,16 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
 def load_joint_revenue_scenarios(batch_directory,save_figures=False):
     """Plot a saved batch summary, using only saved values and objective labels."""
     import pandas as pd
-    directory=_output_path(batch_directory)
+    directory=_output_path(resolve_result_path(batch_directory))
     summary=pd.read_csv(directory/'summary.csv')
+    for column in ('run_directory','evaluations_csv'):
+        if column in summary:
+            summary[column]=summary[column].map(lambda p: str(resolve_result_path(p,directory)) if pd.notna(p) else p)
     columns=('unpenalized_objective','NPV_system','it_capacity_mw')
     if save_figures and all(k in summary for k in columns):
         import matplotlib.pyplot as plt
-        report=directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8])
-        report.mkdir()
+        report=output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8])
+        report.mkdir(parents=True)
         fig,axes=plt.subplots(1,3,figsize=(13,4),layout='constrained')
         for objective,group in summary.groupby('objective',dropna=False):
             group=group.sort_values('revenue_eur_per_mwh_it')
@@ -830,13 +837,14 @@ def save_financial_tables(best, directory):
 def load_joint_hpp_dc_sizing(run_dir,save_figures=False):
     """Read saved outputs; optional figures use a fresh subfolder, never run EMS/EGO."""
     import pandas as pd
-    directory=_output_path(run_dir)
+    directory=_output_path(resolve_result_path(run_dir))
     result=json.loads((directory/'result.json').read_text(encoding='utf8'))
+    result['run_directory']=str(directory)
     history=pd.read_csv(directory/'evaluations.csv')
     if save_figures:
         import matplotlib.pyplot as plt
-        report=_output_path(directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
-        report.mkdir()
+        report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+        report.mkdir(parents=True)
         valid=history[history['status'].isin(['FEASIBLE','BELOW_TARGET'])].copy()
         if not valid.empty:
             fig,axes=plt.subplots(1,2,figsize=(11,4),layout='constrained')

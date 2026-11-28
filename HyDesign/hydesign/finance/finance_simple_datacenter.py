@@ -48,6 +48,47 @@ VECTOR_OUTPUTS = tuple("CAPEX_" + asset + "_vec" for asset in ASSETS) + (
 OUTPUT_NAMES = SCALAR_OUTPUTS + VECTOR_OUTPUTS
 
 
+def delivered_hpp_lcoe(finance, served_facility_energy_mwh):
+    """Report EUR/MWh from saved, validated lifetime finance (no model solve).
+
+    Reuse technology investment vectors, including phased CAPEX and battery
+    replacement, exactly once. OPEX and net terminal residual are allocated
+    from the integrated vectors using their raw HPP shares, as these cash flows
+    are linear in the corresponding raw costs. Exclude DC costs and income tax.
+    The current model repeats the dispatched year without degradation; energy
+    occurs at years 1..T and is discounted, never inflated. This is distinct
+    from the existing annualized-cost / annual-delivery indicator.
+    """
+    f, inputs, assumptions = finance['outputs'], finance['inputs'], finance['assumptions']
+    years = np.asarray(f['finance_years'], dtype=float)
+    horizon = assumptions['hpp_economic_lifetime_years']
+    if not np.array_equal(years, np.arange(horizon + 1)):
+        raise ValueError('Saved finance years do not match the project lifetime')
+    energy = float(served_facility_energy_mwh)
+    if not np.isfinite(energy) or energy <= 0:
+        raise ValueError('Delivered LCOE requires positive finite facility energy in MWh/year')
+    hpp_capex = sum(float(inputs['CAPEX_' + a]) for a in ('w', 's', 'b', 'sh'))
+    hpp_opex = sum(float(inputs['OPEX_' + a]) for a in ('w', 's', 'b', 'sh'))
+    capex = sum(float(inputs[k]) for k in CAPEX_INPUTS)
+    opex = sum(float(inputs[k]) for k in OPEX_INPUTS)
+    def vector(name):
+        v = np.asarray(f[name], dtype=float)
+        if v.shape != years.shape or not np.isfinite(v).all():
+            raise ValueError('Invalid saved financial vector: ' + name)
+        return v
+    investment = sum(vector('CAPEX_' + a + '_vec') for a in ('w', 's', 'b', 'sh'))
+    operating = vector('OPEX_system_vec') * (hpp_opex / opex if opex else 0.)
+    residual = vector('residual_value_vec') * (hpp_capex / capex if capex else 0.)
+    discount = (1 + assumptions['project_discount_rate']) ** years
+    pv_cost = float(np.sum((investment + operating - residual) / discount))
+    pv_energy = float(np.sum(energy / discount[1:]))
+    return dict(LCOE_delivered_EUR_per_MWh=pv_cost / pv_energy,
+                HPP_lifetime_cost_PV_EUR=pv_cost, delivered_energy_PV_MWh=pv_energy,
+                CAPEX_hpp_EUR=hpp_capex, CAPEX_dc_EUR=capex - hpp_capex,
+                served_facility_energy_mwh=energy,
+                lcoe_status='AVAILABLE', lcoe_method='discounted HPP costs / discounted facility delivery; years 1..T, no degradation')
+
+
 def _number(value, name, *, integer=False):
     array = np.asarray(value)
     if array.size != 1 or array.dtype.kind == "b":

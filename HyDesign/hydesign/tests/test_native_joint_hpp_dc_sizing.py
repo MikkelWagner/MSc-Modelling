@@ -635,6 +635,62 @@ class JointTests(unittest.TestCase):
                           'b_E_h [h]':[7,15],adapter.IT_NAME:[15/pue,30/pue]}.items():
             self.assertEqual(cfg['variables'][key]['limits'],value)
 
+    def test_ei_runner_selection_metadata_physical_inputs_and_loading(self):
+        import time
+        from hydesign import Parallel_EGO as native, Parallel_EGO_ei as alternative
+        for enabled in (None,False,True):
+            cfg=dict(self.cfg,hpp_sizing_output_dir=str(self.directory))
+            cfg.pop('ego_update_ei_incumbent',None)
+            if enabled is not None: cfg['ego_update_ei_incumbent']=enabled
+            seen=[]
+            def phase(name,request,configuration,directory):
+                seen.append(name)
+                self.assertNotIn('ego_update_ei_incumbent',request['physical_inputs'])
+                if name=='search':
+                    runner._worker(request)  # Real selection and recorder-saving path, fake driver only.
+                elif name=='recover':
+                    runner.write_evaluation_history([],directory/'evaluations.csv',time.time())
+                    adapter.write_json_atomic(directory/'result.json',dict(
+                        configuration=configuration,run_directory=str(directory),best=None,recovery_complete=True,
+                        final_status='NO_VALIDATED_FEASIBLE_SOLUTION_FOUND',evaluated_designs=0))
+                return dict(termination_reason='NORMAL_EXIT',started_at=time.time(),optimization_seconds=0.)
+            driver=SimpleNamespace(run=lambda:None,recorder=dict(time=[],yopt=[]))
+            with patch.object(runner,'_run_phase',side_effect=phase), \
+                    patch.object(native,'EfficientGlobalOptimizationDriver',return_value=driver) as original, \
+                    patch.object(alternative,'EfficientGlobalOptimizationDriver',return_value=driver) as updated:
+                result=runner.run_native_joint_hpp_dc_sizing(CONFIG,cfg)
+            self.assertEqual(seen,['search','recover','report'])
+            self.assertEqual(original.call_count,0 if enabled else 1)
+            self.assertEqual(updated.call_count,1 if enabled else 0)
+            if enabled: self.assertTrue(updated.call_args.kwargs['ego_update_ei_incumbent'])
+            else: self.assertNotIn('ego_update_ei_incumbent',original.call_args.kwargs)
+            p=runner._output_path(result['run_directory'])
+            saved=json.loads((p/'configuration.json').read_text())
+            module='hydesign.Parallel_EGO_ei' if enabled else 'hydesign.Parallel_EGO'
+            self.assertEqual(saved['ego_module'],module)
+            expected=hashlib.sha256((runner.ROOT/(module.replace('.','/')+'.py')).read_bytes()).hexdigest()
+            self.assertEqual(saved['ego_sha256'],expected)
+            self.assertEqual(saved['native_ego_sha256'],hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
+            loaded,history=runner.load_joint_hpp_dc_sizing(p)
+            self.assertEqual(loaded['ego_module'],module)
+            self.assertEqual(loaded['ego_sha256'],expected)
+            self.assertEqual(loaded['configuration']['ego_update_ei_incumbent'],bool(enabled))
+            self.assertTrue(history.empty)
+            self.assertTrue((p/'native_recorder_joint_hpp_dc_sizing.json').is_file())
+
+    def test_ei_configuration_and_notebook_default(self):
+        import contextlib
+        import io
+        for invalid in ('False',0,1,None):
+            with self.assertRaises(ValueError):
+                runner.prepare_configuration(CONFIG,dict(ego_update_ei_incumbent=invalid))
+        self.assertFalse(runner.prepare_configuration(CONFIG)['ego_update_ei_incumbent'])
+        notebook=json.loads((runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_financial_sizing.ipynb').read_text(encoding='utf8'))
+        namespace={}
+        with contextlib.redirect_stdout(io.StringIO()): exec(''.join(notebook['cells'][1]['source']),namespace)
+        self.assertIs(namespace['ego_update_ei_incumbent'],False)
+        self.assertIs(namespace['config']['ego_update_ei_incumbent'],False)
+
     def test_revenue_batch_retains_prior_results_after_interruption(self):
         import pandas as pd
         cfg=dict(self.cfg,hpp_sizing_output_dir=str(self.directory))

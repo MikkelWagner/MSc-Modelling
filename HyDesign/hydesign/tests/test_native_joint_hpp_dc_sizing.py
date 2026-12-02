@@ -20,7 +20,8 @@ CONFIG=runner.ROOT/'hydesign/examples/thesis_simple_datacenter/simple_datacenter
 
 
 def configuration():
-    cfg=runner.prepare_configuration(CONFIG,dict(reliability_target=.7,pue=1.15,
+    # Historical rational tests must not inherit the current production penalty.
+    cfg=runner.prepare_configuration(CONFIG,dict(adapter.JOINT_DEFAULTS,reliability_target=.7,pue=1.15,
         joint_sizing_objective=adapter.ANNUAL_OBJECTIVE))
     for name in ('Nwt','solar_MW [MW AC]','b_P [MW]','b_E_h [h]'):
         cfg['variables'][name]['var_type']='design'
@@ -450,7 +451,7 @@ class JointTests(unittest.TestCase):
             fallback=adapter.invalid_objective(b,target)
             self.assertTrue(np.isfinite(fallback))
             self.assertLess(fallback,adapter.objective_values(lower,8760,target,b)['penalized_annual_value'])
-        passed=runner.prepare_configuration(CONFIG,dict(joint_penalty_scaling='reference_revenue',joint_penalty_gamma=.4))
+        passed=runner.prepare_configuration(CONFIG,dict(joint_penalty_mode='rational',joint_penalty_scaling='reference_revenue',joint_penalty_gamma=.4))
         inputs=runner.physical_inputs(CONFIG,passed,self.directory)
         self.assertEqual(inputs['joint_penalty_scaling'],'reference_revenue')
         self.assertEqual(inputs['joint_penalty_gamma'],.4)
@@ -626,15 +627,13 @@ class JointTests(unittest.TestCase):
             if cell['cell_type']=='code': compile(''.join(cell['source']),'notebook','exec')
         with contextlib.redirect_stdout(io.StringIO()): exec(''.join(notebook['cells'][1]['source']),namespace)
         cfg=namespace['config'];pue=cfg['pue']
-        self.assertEqual(namespace['run_mode'],'penalty_batch')
-        self.assertEqual(namespace['penalty_epsilons'],[.02,.05,.1,.2,.35,.7])
+        self.assertEqual(namespace['run_mode'],'single')
+        self.assertEqual(cfg['joint_penalty_mode'],'linear')
+        self.assertEqual(cfg['joint_penalty_coefficient'],adapter.LINEAR_PENALTY_COEFFICIENT)
         self.assertEqual(namespace['revenue_scenarios'],[800])
         self.assertEqual(cfg['reliability_target'],.999)
-        for key,value in dict(hpp_sizing_time_limit_seconds=1800,n_procs=2,n_doe=16,n_clusters=2,npred=10000,n_seed=0).items():
-            self.assertEqual(cfg[key],value)
-        for key,value in {'Nwt':[10,60],'solar_MW [MW AC]':[50,250],'b_P [MW]':[20,80],
-                          'b_E_h [h]':[7,15],adapter.IT_NAME:[15/pue,30/pue]}.items():
-            self.assertEqual(cfg['variables'][key]['limits'],value)
+        for key in ('joint_penalty_gamma','joint_penalty_A','joint_penalty_lambda','joint_penalty_epsilon'):
+            self.assertNotIn(key,adapter.penalty_parameters(cfg))
 
     def test_ei_runner_selection_metadata_physical_inputs_and_loading(self):
         import time

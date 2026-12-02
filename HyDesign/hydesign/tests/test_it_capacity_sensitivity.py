@@ -135,7 +135,8 @@ class ITCapacityTests(unittest.TestCase):
         self.assertEqual(ns['it_capacity_scenarios_mw'],[15,20,25,30])
         self.assertEqual(ns['it_sensitivity_overrides']['hpp_sizing_time_limit_seconds'],1800)
         self.assertEqual(ns['it_sensitivity_overrides']['n_seed'],0)
-        self.assertEqual(ns['it_sensitivity_overrides']['joint_penalty_epsilon'],.01)
+        self.assertEqual(ns['config']['joint_penalty_mode'],'linear')
+        self.assertNotIn('joint_penalty_coefficient',ns['it_sensitivity_overrides'])
         for cell in notebook['cells']:
             if cell['cell_type']=='code': compile(''.join(cell['source']),'<notebook>','exec')
 

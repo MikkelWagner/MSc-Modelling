@@ -56,7 +56,11 @@ def prepare_configuration(config_path, overrides=None):
     cfg.setdefault('ego_update_ei_incumbent',False)
     if not isinstance(cfg['ego_update_ei_incumbent'],bool):
         raise ValueError('ego_update_ei_incumbent must be boolean')
-    penalty_parameters(cfg)
+    params=penalty_parameters(cfg)
+    if cfg.get('joint_penalty_mode')=='linear':
+        for key in ('joint_penalty_gamma','joint_penalty_A','joint_penalty_lambda','joint_penalty_epsilon'):
+            cfg.pop(key,None)
+        cfg.update(params)
     import math
     if not math.isfinite(cfg['pue']) or cfg['pue'] < 1:
         raise ValueError('PUE must be finite and >= 1')
@@ -106,7 +110,9 @@ def write_evaluation_history(records,path,started_at):
         row.update(e)
         for key in SCALAR_OUTPUTS: row.setdefault(key,None)
         row['joint_penalty_scaling']=r.get('joint_penalty_scaling','economic_bound')
-        for k in ('joint_penalty_gamma','reference_revenue_eur_per_year','penalty_scale_eur_per_year'):
+        for k in ('joint_penalty_gamma','reference_revenue_eur_per_year','penalty_scale_eur_per_year',
+                  'joint_penalty_mode','joint_penalty_coefficient','effective_penalty_per_excess_hour',
+                  'datacenter_firm_revenue_per_mwh_it'):
             row[k]=r.get(k)
         for k in ('score','objective','objective_units','reliability_target','lcoe_hpp_eur_per_mwh',
                   'unpenalized_objective','penalized_objective','reliability_penalty',
@@ -222,7 +228,10 @@ def independently_validate(records,inputs,variables,run_dir):
             for key,value in scoring.items():
                 if key not in r and mode==ANNUAL_OBJECTIVE and key in (
                         'unpenalized_objective','penalized_objective','reliability_penalty'): continue
-                equal(r[key],value)
+                if value is None:
+                    if r.get(key) is not None: raise ValueError(f'Unexpected monetary penalty: {key}')
+                else:
+                    equal(r[key],value)
             equal(r['score'],scoring['penalized_objective'])
             var=variables[IT_NAME]
             lo,hi=var['limits'] if var['var_type']=='design' else (var['value'],var['value'])
@@ -374,6 +383,8 @@ def run_joint_penalty_scenarios(config_path, overrides, penalty_epsilons):
         joint_penalty_gamma=.25,joint_penalty_A=2.,joint_penalty_lambda=1e-9)
     requested.update(deepcopy(overrides or {}))
     cfg=prepare_configuration(config_path,requested)
+    if cfg['joint_penalty_mode']!='rational':
+        raise ValueError('penalty_batch is the legacy rational epsilon sweep; select rational mode explicitly')
     if cfg['datacenter_firm_revenue_per_mwh_it']!=800:
         raise ValueError('This penalty batch requires one fixed revenue of EUR 800/MWh IT')
     if cfg['joint_sizing_objective']!='NPV_over_PV_CAPEX_system':
@@ -525,6 +536,8 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind, re
                     row[key]=s.get(key)
                 for key in ('reference_revenue_pv_eur','reference_capex_pv_eur','objective_penalty_scale'):
                     row[key]=best.get('penalty_scales',{}).get(key,row.get(key))
+                for key in ('joint_penalty_mode','joint_penalty_coefficient','effective_penalty_per_excess_hour'):
+                    row[key]=best.get('penalty_scales',{}).get(key)
             if penalty_batch:
                 count=result.get('evaluated_designs',0)
                 row['feasible_percentage']=100*result.get('feasible_evaluations',0)/count if count else None

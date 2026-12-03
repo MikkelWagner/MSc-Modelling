@@ -17,6 +17,10 @@ env/
 /results/
 # Optimization outputs stay local; preserve selected reference results separately.
 /HyDesign/hpp_sizing_runs/
+/HyDesign/joint_hpp_dc_sizing_runs/
+# Ignore this generated-results folder at any depth.
+hpp_sizing_runs/
+/joint_hpp_dc_sizing_runs/
 
 # Private/confidential data
 /data/private/

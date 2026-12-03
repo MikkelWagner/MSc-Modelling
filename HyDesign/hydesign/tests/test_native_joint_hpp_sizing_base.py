@@ -1,4 +1,5 @@
 """Focused joint-interface tests; --integration adds annual CPLEX parity and short EGO."""
+from hydesign.thesis_paths import results_path
 from copy import deepcopy
 import csv
 import json
@@ -225,7 +226,7 @@ def run_integration():
     # the production budget in mostly infeasible regions. Notebook bounds stay broad.
     cfg.update(hpp_sizing_time_limit_seconds=60, n_doe=8, n_seed=1, n_clusters=1,
                n_procs=2, npred=100, max_iter=1, ems_time_limit_seconds=30,
-               hpp_sizing_output_dir=str(execution.ROOT/"joint_hpp_dc_sizing_runs"))
+               hpp_sizing_output_dir=str(execution.results_path('optimization/joint_hpp_dc_sizing_runs')))
     for name, limits in (("Nwt", [40, 42]), ("solar_MW [MW AC]", [180, 190]),
                          ("b_P [MW]", [25, 30]), ("b_E_h [h]", [8, 10]),
                          (joint.IT_NAME, [8, 14])):

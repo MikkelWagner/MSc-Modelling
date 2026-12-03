@@ -1,4 +1,5 @@
 """Controlled full-year smoke checks, deliberately shorter than the 600 s run."""
+from hydesign.thesis_paths import results_path
 from pathlib import Path
 import json
 import copy
@@ -67,12 +68,12 @@ def main():
     timeout.prob.cleanup()
     result = run_hpp_sizing(config_path,dict(hpp_sizing_time_limit_seconds=90, ems_time_limit_seconds=15,
         n_doe=3,max_iter=1,n_clusters=1,npred=300,n_procs=1,
-        hpp_sizing_output_dir=str(root/'docs/benchmarks/runs_with_hpp_sizing')))
+        hpp_sizing_output_dir=str(results_path('sensitivity/benchmarks/runs_with_hpp_sizing'))))
     report['short_search']=result
     print('D: short search',result['termination_reason'],result['error'],flush=True)
     assert result['termination_reason'] != 'error', result['error']
     short = run_hpp_sizing(config_path,dict(hpp_sizing_time_limit_seconds=.01,
-        hpp_sizing_output_dir=str(root/'docs/benchmarks/runs_with_hpp_sizing')))
+        hpp_sizing_output_dir=str(results_path('sensitivity/benchmarks/runs_with_hpp_sizing'))))
     assert short['termination_reason']=='outer_time_limit'
     assert short['best'] is None and short['evaluated_designs']==0
     report['short_deadline']=short
@@ -82,7 +83,7 @@ def main():
     variables['Nwt']['value'] = 400
     timed = run_hpp_sizing(config_path,dict(hpp_sizing_time_limit_seconds=25,ems_time_limit_seconds=5,
         variables=variables,n_doe=8,max_iter=20,n_clusters=1,npred=300,n_procs=2,
-        hpp_sizing_output_dir=str(root/'docs/benchmarks/runs_with_hpp_sizing')))
+        hpp_sizing_output_dir=str(results_path('sensitivity/benchmarks/runs_with_hpp_sizing'))))
     assert timed['termination_reason']=='outer_time_limit',timed['error']
     assert timed['best'] is not None
     report['deadline_with_incumbent']=timed
@@ -93,11 +94,11 @@ def main():
     variables['b_P [MW]']['value'] = 0
     none = run_hpp_sizing(config_path,dict(hpp_sizing_time_limit_seconds=30,ems_time_limit_seconds=5,
         variables=variables,n_doe=3,max_iter=1,n_clusters=1,npred=300,n_procs=1,
-        hpp_sizing_output_dir=str(root/'docs/benchmarks/runs_with_hpp_sizing')))
+        hpp_sizing_output_dir=str(results_path('sensitivity/benchmarks/runs_with_hpp_sizing'))))
     assert none['best'] is None and none['termination_reason'] != 'error',none['error']
     report['no_feasible_search']=none
     print('E: deadline stops launches safely',flush=True)
-    destination = root/'docs/benchmarks/validation_with_hpp_sizing.json'
+    destination = results_path('sensitivity/benchmarks/validation_with_hpp_sizing.json')
     destination.write_text(json.dumps(report,indent=2,default=lambda v:v.item() if isinstance(v,np.generic) else v.tolist()),encoding='utf8')
     print('Report:',destination,flush=True)
 

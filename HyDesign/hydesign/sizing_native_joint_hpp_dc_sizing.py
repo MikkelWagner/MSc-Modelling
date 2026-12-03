@@ -1,9 +1,10 @@
-"""Joint financial sizing through unchanged native Parallel EGO.
+"""Joint financial sizing through native EGO or optional updated-incumbent EI.
 
 Search, saved-dispatch recovery and plotting have separate contained deadlines.
 No search algorithm or EMS is implemented here. Saved results can be inspected
 and plotted without constructing a model or invoking CPLEX.
 """
+from hydesign.thesis_paths import results_path, output_directory, resolve_result_path
 from copy import deepcopy
 from datetime import datetime, timezone
 import csv
@@ -52,7 +53,14 @@ def prepare_configuration(config_path, overrides=None):
     mode=selected_objective(cfg)
     cfg['hpp_sizing_objective'] = OBJECTIVE if mode=='net_annual_value_system' else 'maximize_penalized_'+mode
     for key,value in {**JOINT_DEFAULTS,**CONTROL_DEFAULTS}.items(): cfg.setdefault(key,value)
-    penalty_parameters(cfg)
+    cfg.setdefault('ego_update_ei_incumbent',False)
+    if not isinstance(cfg['ego_update_ei_incumbent'],bool):
+        raise ValueError('ego_update_ei_incumbent must be boolean')
+    params=penalty_parameters(cfg)
+    if cfg.get('joint_penalty_mode')=='linear':
+        for key in ('joint_penalty_gamma','joint_penalty_A','joint_penalty_lambda','joint_penalty_epsilon'):
+            cfg.pop(key,None)
+        cfg.update(params)
     import math
     if not math.isfinite(cfg['pue']) or cfg['pue'] < 1:
         raise ValueError('PUE must be finite and >= 1')
@@ -68,7 +76,7 @@ def prepare_configuration(config_path, overrides=None):
     if not isinstance(cfg['hpp_sizing_prevent_sleep'],bool):
         raise ValueError('hpp_sizing_prevent_sleep must be boolean')
     if not overrides or 'hpp_sizing_output_dir' not in overrides:
-        cfg['hpp_sizing_output_dir'] = str(ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing')
+        cfg['hpp_sizing_output_dir'] = str(results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing'))
     return cfg
 
 
@@ -102,7 +110,9 @@ def write_evaluation_history(records,path,started_at):
         row.update(e)
         for key in SCALAR_OUTPUTS: row.setdefault(key,None)
         row['joint_penalty_scaling']=r.get('joint_penalty_scaling','economic_bound')
-        for k in ('joint_penalty_gamma','reference_revenue_eur_per_year','penalty_scale_eur_per_year'):
+        for k in ('joint_penalty_gamma','reference_revenue_eur_per_year','penalty_scale_eur_per_year',
+                  'joint_penalty_mode','joint_penalty_coefficient','effective_penalty_per_excess_hour',
+                  'datacenter_firm_revenue_per_mwh_it'):
             row[k]=r.get(k)
         for k in ('score','objective','objective_units','reliability_target','lcoe_hpp_eur_per_mwh',
                   'unpenalized_objective','penalized_objective','reliability_penalty',
@@ -150,7 +160,7 @@ def independently_validate(records,inputs,variables,run_dir):
                 lo,hi=var['limits'] if var['var_type']=='design' else (var['value'],var['value'])
                 if not lo-1e-9<=value<=hi+1e-9: raise ValueError('Saved design outside domain')
             if abs(d[3]-round(d[3]))>1e-9: raise ValueError('Noninteger turbine count')
-            path=Path(r['dispatch_path'])
+            path=resolve_result_path(r['dispatch_path'], run_dir)
             if hashlib.sha256(path.read_bytes()).hexdigest()!=r['dispatch_sha256']:
                 raise ValueError('Dispatch archive checksum mismatch')
             with np.load(path,allow_pickle=False) as archive:
@@ -218,7 +228,10 @@ def independently_validate(records,inputs,variables,run_dir):
             for key,value in scoring.items():
                 if key not in r and mode==ANNUAL_OBJECTIVE and key in (
                         'unpenalized_objective','penalized_objective','reliability_penalty'): continue
-                equal(r[key],value)
+                if value is None:
+                    if r.get(key) is not None: raise ValueError(f'Unexpected monetary penalty: {key}')
+                else:
+                    equal(r[key],value)
             equal(r['score'],scoring['penalized_objective'])
             var=variables[IT_NAME]
             lo,hi=var['limits'] if var['var_type']=='design' else (var['value'],var['value'])
@@ -249,7 +262,11 @@ def independently_validate(records,inputs,variables,run_dir):
 
 
 def _worker(request):
-    from hydesign.Parallel_EGO import EfficientGlobalOptimizationDriver
+    cfg=request['configuration']
+    if cfg.get('ego_update_ei_incumbent',False):
+        from hydesign.Parallel_EGO_ei import EfficientGlobalOptimizationDriver
+    else:
+        from hydesign.Parallel_EGO import EfficientGlobalOptimizationDriver
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
         hpp_model_simple_datacenter_joint_hpp_dc_sizing as Model, VARIABLE_NAMES,OBJECTIVES,selected_objective,write_json_atomic)
     directory=Path(request['run_directory']); cfg=request['configuration']
@@ -260,6 +277,7 @@ def _worker(request):
             inputs.update({k:cfg[k] for k in NATIVE_SETTINGS})
             inputs.update(hpp_model=Model,opt_var=OBJECTIVES[selected_objective(cfg)][0],
                 final_design_fn=str(directory/'native_proposal_joint_hpp_dc_sizing.csv'))
+            if cfg.get('ego_update_ei_incumbent',False): inputs['ego_update_ei_incumbent']=True
             ego=EfficientGlobalOptimizationDriver(**inputs); ego.run()
             write_json_atomic(directory/'native_recorder_joint_hpp_dc_sizing.json',ego.recorder)
             status=dict(status='NATIVE_COMPLETED')
@@ -310,12 +328,16 @@ def _run_phase(phase,request,cfg,directory):
 def run_native_joint_hpp_dc_sizing(config_path,overrides=None):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import write_json_atomic,economic_bounds
     cfg=prepare_configuration(config_path,overrides)
-    directory=_output_path(Path(cfg['hpp_sizing_output_dir'])/(
+    directory=_output_path(output_directory(cfg['hpp_sizing_output_dir'])/(
         datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]+'_joint_hpp_dc_sizing'))
     (directory/'evaluations').mkdir(parents=True)
     inputs=physical_inputs(config_path,cfg,directory)
+    inputs.pop('ego_update_ei_incumbent',None)  # Optimizer selection is not a physical-model assumption.
+    ego_module='hydesign.Parallel_EGO_ei' if cfg['ego_update_ei_incumbent'] else 'hydesign.Parallel_EGO'
     request=dict(configuration=cfg,physical_inputs=inputs,run_directory=str(directory),
         economic_bounds=economic_bounds(inputs,cfg['variables']),
+        ego_module=ego_module,
+        ego_sha256=hashlib.sha256((ROOT/(ego_module.replace('.','/')+'.py')).read_bytes()).hexdigest(),
         native_ego_sha256=hashlib.sha256((ROOT/'hydesign/Parallel_EGO.py').read_bytes()).hexdigest())
     write_json_atomic(directory/'configuration.json',request)
     print('Joint HPP-DC results:',directory,flush=True)
@@ -331,6 +353,7 @@ def run_native_joint_hpp_dc_sizing(config_path,overrides=None):
     result=json.loads(path.read_text()) if path.exists() else dict(outcome,best=None,
         configuration=cfg,run_directory=str(directory),recovery_complete=False)
     result['recovery_process']=recovery
+    result.update(ego_module=request['ego_module'],ego_sha256=request['ego_sha256'])
     if not result.get('recovery_complete'): result['final_status']='RECOVERY_INCOMPLETE'
     write_json_atomic(path,result)
     report=_run_phase('report',request,cfg,directory)
@@ -360,11 +383,31 @@ def run_joint_penalty_scenarios(config_path, overrides, penalty_epsilons):
         joint_penalty_gamma=.25,joint_penalty_A=2.,joint_penalty_lambda=1e-9)
     requested.update(deepcopy(overrides or {}))
     cfg=prepare_configuration(config_path,requested)
+    if cfg['joint_penalty_mode']!='rational':
+        raise ValueError('penalty_batch is the legacy rational epsilon sweep; select rational mode explicitly')
     if cfg['datacenter_firm_revenue_per_mwh_it']!=800:
         raise ValueError('This penalty batch requires one fixed revenue of EUR 800/MWh IT')
     if cfg['joint_sizing_objective']!='NPV_over_PV_CAPEX_system':
         raise ValueError('This penalty batch compares NPV_over_PV_CAPEX_system')
     return _run_joint_scenarios(config_path,cfg,penalty_epsilons,'penalty')
+
+
+def run_joint_it_scenarios(config_path, overrides, it_capacity_scenarios_mw,
+                           historical_references=None, plot_convergence=True):
+    """Native fixed-input sweep; retain four HPP variables and all joint physics.
+
+    Each scenario has an independent search budget. The common configuration
+    is resolved once; only the installed IT input and output directory vary.
+    """
+    cfg = prepare_configuration(config_path, deepcopy(overrides or {}))
+    if cfg['joint_sizing_objective'] != 'NPV_over_PV_CAPEX_system':
+        raise ValueError('IT sensitivity compares NPV_over_PV_CAPEX_system')
+    active = {k for k,v in cfg['variables'].items() if v['var_type']=='design'}
+    from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import IT_NAME
+    if active - {IT_NAME} != {'Nwt','solar_MW [MW AC]','b_P [MW]','b_E_h [h]'}:
+        raise ValueError('IT sensitivity requires the four HPP design variables')
+    return _run_joint_scenarios(config_path,cfg,it_capacity_scenarios_mw,'it_sensitivity',
+        dict(historical_references=historical_references or {}, plot_convergence=plot_convergence))
 
 
 def _penalty_summary_values(config):
@@ -382,30 +425,36 @@ def _penalty_summary_values(config):
         penalty_slope_units='NPV/PV CAPEX per excess failed hour')
 
 
-def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind):
-    """Shared timestamped batch/checkpoint loop for revenue and epsilon sweeps."""
+def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind, reporting=None):
+    """Shared timestamped batch/checkpoint loop for revenue, epsilon and IT sweeps."""
     import math
     import os
     import pandas as pd
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import write_json_atomic
     rates=list(scenario_values)
     penalty_batch=batch_kind=='penalty'
+    it_batch=batch_kind=='it_sensitivity'
     if not rates or any(isinstance(r,bool) or not isinstance(r,(int,float)) or
                         not math.isfinite(r) or r<0 for r in rates):
-        raise ValueError('Provide finite positive epsilons' if penalty_batch else
+        raise ValueError('Provide finite positive IT capacities in MW' if it_batch else
+                         'Provide finite positive epsilons' if penalty_batch else
                          'Provide finite nonnegative revenue assumptions in EUR/MWh_IT')
     if penalty_batch and (any(v<=0 for v in rates) or len(set(rates))!=len(rates)):
         raise ValueError('Provide distinct, finite, strictly positive penalty epsilons')
+    if it_batch and (any(v<=0 for v in rates) or len(set(rates))!=len(rates)):
+        raise ValueError('Provide distinct, finite, strictly positive IT capacities in MW')
     base=deepcopy(overrides)
-    parent=base.get('hpp_sizing_output_dir',ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing')
+    parent=output_directory(base.get('hpp_sizing_output_dir',results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')))
     batch=_output_path(Path(parent)/(batch_kind+'_batch_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
     batch.mkdir(parents=True,exist_ok=False)
     write_json_atomic(batch/'configuration.json',dict(config_path=str(Path(config_path).resolve()),
-        **({'penalty_epsilons':rates,'batch_kind':'penalty','varied_parameter':'joint_penalty_epsilon'}
+        **({'it_capacity_scenarios_mw':rates,'batch_kind':batch_kind,'varied_parameter':'it_capacity_mw',
+            'reporting':reporting or {}} if it_batch else
+           {'penalty_epsilons':rates,'batch_kind':'penalty','varied_parameter':'joint_penalty_epsilon'}
            if penalty_batch else {'revenue_scenarios':rates}),overrides=base,summary_units=dict(
             CAPEX='EUR',NPV='EUR',annual_flows='EUR/year',ratios='dimensionless',payback='years',
             selected_objective='see objective_units column')))
-    rows=[dict(scenario_index=i+1,revenue_eur_per_mwh_it=base['datacenter_firm_revenue_per_mwh_it'] if penalty_batch else r,
+    rows=[dict(scenario_index=i+1,revenue_eur_per_mwh_it=base['datacenter_firm_revenue_per_mwh_it'] if penalty_batch or it_batch else r,
                status='PENDING',run_directory=None,
                evaluations_csv=None,error=None) for i,r in enumerate(rates)]
     if penalty_batch:
@@ -421,6 +470,10 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind):
                 time_to_best_evaluated_feasible_seconds=None)
     from hydesign.finance.finance_simple_datacenter import SCALAR_OUTPUTS
     for row in rows: row.update(dict.fromkeys(SCALAR_OUTPUTS))
+    if it_batch:
+        for row,it in zip(rows,rates):
+            row.update(dict.fromkeys(IT_SUMMARY_FIELDS))
+            row.update(requested_it_capacity_mw=it, validation_status='NOT_RUN')
     def save_summary():
         temporary=batch/'summary.tmp'
         pd.DataFrame(rows).to_csv(temporary,index=False)
@@ -429,21 +482,32 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind):
     print(batch_kind.capitalize()+' batch:',batch,flush=True)
     for row in rows:
         rate=row['revenue_eur_per_mwh_it']
-        label=(f"epsilon_{row['joint_penalty_epsilon']:.12g}".replace('.','p') if penalty_batch
+        label=(f"scenario_{row['scenario_index']:02d}_it_{row['requested_it_capacity_mw']:g}_mw" if it_batch else
+               f"epsilon_{row['joint_penalty_epsilon']:.12g}".replace('.','p') if penalty_batch
                else f"scenario_{row['scenario_index']:02d}_revenue_{rate:g}_eur_per_mwh_it")
         scenario=_output_path(batch/label)
         cfg=deepcopy(base)
         cfg.update(datacenter_firm_revenue_per_mwh_it=rate,hpp_sizing_output_dir=str(scenario))
         if penalty_batch: cfg['joint_penalty_epsilon']=row['joint_penalty_epsilon']
+        if it_batch:
+            from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import IT_NAME
+            cfg['variables'][IT_NAME]=dict(var_type='fixed',types='float',value=row['requested_it_capacity_mw'])
         row.update(status='RUNNING',scenario_directory=str(scenario))
         save_summary()
-        print('Penalty epsilon:' if penalty_batch else 'Revenue assumption [EUR/MWh_IT]:',
-              cfg['joint_penalty_epsilon'] if penalty_batch else rate,flush=True)
+        print('Installed IT [MW]:' if it_batch else 'Penalty epsilon:' if penalty_batch else 'Revenue assumption [EUR/MWh_IT]:',
+              row['requested_it_capacity_mw'] if it_batch else cfg['joint_penalty_epsilon'] if penalty_batch else rate,flush=True)
         result={}
         try:
             if penalty_batch: row.update(_penalty_summary_values(cfg))
             result=run_native_joint_hpp_dc_sizing(config_path,cfg)
             directory=_output_path(result['run_directory'])
+            if it_batch:
+                row.update(_it_summary_values(result, directory, row['requested_it_capacity_mw']))
+                # Extend this new run only. Existing runs are never rewritten on reload.
+                result['it_sensitivity']=dict(requested_it_capacity_mw=row['requested_it_capacity_mw'])
+                if result.get('best') and row['validation_status']=='VALIDATED_FEASIBLE':
+                    result['best']['electricity_cost_reporting']={k:row[k] for k in IT_LCOE_FIELDS}
+                write_json_atomic(directory/'result.json',result)
             history=directory/'evaluations.csv'
             row.update(status=result['final_status'],run_directory=str(directory),
                 objective=result['configuration'].get('joint_sizing_objective','net_annual_value_system'),
@@ -472,6 +536,8 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind):
                     row[key]=s.get(key)
                 for key in ('reference_revenue_pv_eur','reference_capex_pv_eur','objective_penalty_scale'):
                     row[key]=best.get('penalty_scales',{}).get(key,row.get(key))
+                for key in ('joint_penalty_mode','joint_penalty_coefficient','effective_penalty_per_excess_hour'):
+                    row[key]=best.get('penalty_scales',{}).get(key)
             if penalty_batch:
                 count=result.get('evaluated_designs',0)
                 row['feasible_percentage']=100*result.get('feasible_evaluations',0)/count if count else None
@@ -496,13 +562,164 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind):
             raise
         except Exception as exc:
             row.update(status='ERROR',error=f'{type(exc).__name__}: {exc}')
+            if it_batch: row['validation_status']='ERROR'
         finally:
             save_summary()
         if result.get('termination_reason')=='USER_INTERRUPTED':
             break
-    if penalty_batch: load_joint_penalty_scenarios(batch,save_figures=True)
+    if it_batch: load_joint_it_scenarios(batch,save_figures=True)
+    elif penalty_batch: load_joint_penalty_scenarios(batch,save_figures=True)
     else: load_joint_revenue_scenarios(batch,save_figures=True)
     return batch,pd.DataFrame(rows)
+
+
+IT_LCOE_FIELDS = (
+    'LCOE_delivered_EUR_per_MWh', 'HPP_lifetime_cost_PV_EUR', 'delivered_energy_PV_MWh',
+    'CAPEX_hpp_EUR', 'CAPEX_dc_EUR', 'lcoe_status', 'lcoe_method',
+)
+IT_SUMMARY_FIELDS = IT_LCOE_FIELDS + (
+    'requested_it_capacity_mw', 'it_capacity_mw', 'facility_load_mw',
+    'Nwt', 'wind_MW', 'PV_MW_AC', 'battery_MW', 'battery_MWh', 'battery_duration_h',
+    'firm_reliability_percent', 'LOLH', 'EENS', 'served_facility_energy_mwh',
+    'curtailed_energy_mwh', 'CAPEX_hpp_MEUR', 'CAPEX_dc_MEUR', 'CAPEX_system_MEUR',
+    'NPV_system_MEUR', 'CAPEX_PV_system_MEUR', 'NPV_over_PV_CAPEX_system',
+    'optimization_minutes', 'evaluations', 'feasible_evaluations', 'physical_validation_passed',
+    'validation_status', 'n_seed', 'ego_module', 'ego_update_ei_incumbent',
+)
+
+
+def _it_summary_values(result, directory, requested_it):
+    """Report only the independently recovered feasible best, using saved data."""
+    import numpy as np
+    import pandas as pd
+    from hydesign.finance.finance_simple_datacenter import delivered_hpp_lcoe, SCALAR_OUTPUTS
+    cfg = result['configuration']
+    row = dict.fromkeys(IT_SUMMARY_FIELDS + SCALAR_OUTPUTS)
+    row.update(requested_it_capacity_mw=requested_it, status=result['final_status'],
+        validation_status='NO_VALIDATED_FEASIBLE_DESIGN', n_seed=cfg.get('n_seed'),
+        ego_module=result.get('ego_module'), ego_update_ei_incumbent=cfg.get('ego_update_ei_incumbent',False),
+        evaluations=result.get('evaluated_designs'), feasible_evaluations=result.get('feasible_evaluations'),
+        optimization_minutes=(result['optimization_seconds']/60 if result.get('optimization_seconds') is not None else None),
+        search_seconds=result.get('optimization_seconds'), total_seconds=result.get('total_seconds'),
+        termination_reason=result.get('termination_reason'), error=result.get('error'),
+        reliability_target=cfg['reliability_target'], run_directory=str(directory),
+        evaluations_csv=str(directory/'evaluations.csv'))
+    best = result.get('best')
+    if not best:
+        return row
+    d, e, m = best['design'], best['economics'], best['metrics']
+    if not (best.get('physical_validation_passed') and best.get('validation',{}).get('outer_feasible')):
+        raise ValueError('Sensitivity reporting requires an independently validated feasible design')
+    np.testing.assert_allclose(d[11], requested_it, rtol=0, atol=1e-9)
+    np.testing.assert_allclose(e['facility_load_mw'], requested_it*cfg['pue'], rtol=1e-10)
+    energy = float(e['served_facility_energy_mwh'])
+    np.testing.assert_allclose(energy, e['served_it_energy_mwh']*cfg['pue'], rtol=1e-9, atol=1e-6)
+    row.update(validation_status='VALIDATED_FEASIBLE',physical_validation_passed=True,
+        it_capacity_mw=d[11],facility_load_mw=e['facility_load_mw'],Nwt=d[3],wind_MW=d[2]*d[3],
+        PV_MW_AC=d[5],battery_MW=d[9],battery_duration_h=d[10],battery_MWh=d[9]*d[10],
+        firm_reliability_percent=100*m['firm_reliability'],LOLH=m['LOLH'],EENS=m['EENS'],
+        served_facility_energy_mwh=energy)
+    row.update({k:e.get(k) for k in SCALAR_OUTPUTS})
+    for k in ('CAPEX_system','NPV_system','CAPEX_PV_system'):
+        row[k+'_MEUR'] = e[k]/1e6 if e.get(k) is not None else None
+    hourly_path = directory/'hourly_joint_hpp_dc_sizing.csv'
+    if hourly_path.exists():
+        hourly = pd.read_csv(hourly_path,usecols=['served_facility_mw','curtailment_mw'])
+        # These archives contain hourly MW: each interval is exactly one hour.
+        np.testing.assert_allclose(hourly.served_facility_mw.sum(),energy,rtol=1e-9,atol=1e-6)
+        row['curtailed_energy_mwh']=float(hourly.curtailment_mw.sum())
+    try:
+        row.update(delivered_hpp_lcoe(best['finance'],energy))
+        row['CAPEX_hpp_MEUR']=row['CAPEX_hpp_EUR']/1e6
+        row['CAPEX_dc_MEUR']=row['CAPEX_dc_EUR']/1e6
+    except (KeyError,ValueError,TypeError) as exc:
+        row['lcoe_status']='UNAVAILABLE: '+str(exc)
+    return row
+
+
+def load_joint_it_scenarios(batch_directory, save_figures=False,
+                            historical_references=None, plot_convergence=None):
+    """Rebuild a sensitivity summary/figures from saved results, never EMS/EGO.
+
+    Original summaries, results and figures remain untouched. Regenerated
+    summary.csv and plots are written into a fresh figures_* directory.
+    Pass {} to remove historical benchmarks, or None to use saved references.
+    """
+    import numpy as np
+    import pandas as pd
+    directory=_output_path(resolve_result_path(batch_directory))
+    manifest=json.loads((directory/'configuration.json').read_text(encoding='utf8'))
+    if manifest.get('batch_kind')!='it_sensitivity':
+        raise ValueError('Not an IT-capacity sensitivity batch')
+    path=directory/'summary.csv'
+    rows=pd.read_csv(path).to_dict('records') if path.exists() else [
+        dict(scenario_index=i+1,requested_it_capacity_mw=value,status='NOT_COMPLETED')
+        for i,value in enumerate(manifest['it_capacity_scenarios_mw'])]
+    for row in rows:
+        requested=row['requested_it_capacity_mw']
+        scenario=directory/f"scenario_{int(row['scenario_index']):02d}_it_{requested:g}_mw"
+        results=sorted(scenario.glob('*/result.json'))
+        if not results: continue
+        result=json.loads(results[-1].read_text(encoding='utf8'))
+        try:
+            row.update(_it_summary_values(result,results[-1].parent,requested))
+        except (ValueError,AssertionError,KeyError) as exc:
+            from hydesign.finance.finance_simple_datacenter import SCALAR_OUTPUTS
+            row.update(dict.fromkeys(IT_SUMMARY_FIELDS + SCALAR_OUTPUTS))
+            row.update(requested_it_capacity_mw=requested,status='ERROR',validation_status='ERROR',error=str(exc))
+    summary=pd.DataFrame(rows).reindex(columns=list(dict.fromkeys(
+        [k for row in rows for k in row]+list(IT_SUMMARY_FIELDS))))
+    if not save_figures: return summary
+    import matplotlib.pyplot as plt
+    report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+    report.mkdir(parents=True)
+    summary.to_csv(report/'summary.csv',index=False)
+    references=(manifest.get('reporting',{}).get('historical_references',{})
+                if historical_references is None else historical_references)
+    if plot_convergence is None: plot_convergence=manifest.get('reporting',{}).get('plot_convergence',True)
+    ordered=summary.sort_values('requested_it_capacity_mw')
+    valid=ordered.validation_status.eq('VALIDATED_FEASIBLE')
+    def finish(fig,name):
+        for ext in ('png','pdf'): fig.savefig(report/(name+'.'+ext),dpi=180)
+        plt.close(fig)
+    for name,column,label in (
+        ('it_financial_sensitivity','NPV_over_PV_CAPEX_system','Best validated feasible NPV / PV(CAPEX) [-]'),
+        ('it_lcoe_sensitivity','LCOE_delivered_EUR_per_MWh','Delivered HPP LCOE [EUR/MWh]')):
+        fig,ax=plt.subplots(figsize=(8,4.5),layout='constrained')
+        y=pd.to_numeric(ordered[column],errors='coerce').where(valid)
+        ax.plot(ordered.requested_it_capacity_mw,y,'o-',label='Fixed IT: validated feasible designs')
+        missing=~valid | ~np.isfinite(y)
+        if missing.any():
+            ax.scatter(ordered.loc[missing,'requested_it_capacity_mw'],np.full(missing.sum(),.05),
+                marker='x',color='red',transform=ax.get_xaxis_transform(),label='No validated result / metric unavailable')
+        if name=='it_financial_sensitivity':
+            for reference,value in references.items():
+                ax.axhline(value,ls='--',alpha=.7,label=f'Historical joint result ({reference}): {value:g}')
+        ax.set(xlabel='Installed IT capacity [MW]',ylabel=label); ax.grid(alpha=.2); ax.legend(fontsize=8)
+        finish(fig,name)
+    fig,axes=plt.subplots(1,2,figsize=(11,4.5),layout='constrained')
+    for key,label in (('wind_MW','Wind'),('PV_MW_AC','PV AC'),('battery_MW','Battery power')):
+        axes[0].plot(ordered.requested_it_capacity_mw,pd.to_numeric(ordered[key],errors='coerce').where(valid),'o-',label=label)
+    axes[1].plot(ordered.requested_it_capacity_mw,pd.to_numeric(ordered.battery_MWh,errors='coerce').where(valid),'o-')
+    for ax,unit in zip(axes,('Installed power [MW]','Battery energy [MWh]')):
+        ax.set(xlabel='Installed IT capacity [MW]',ylabel=unit); ax.grid(alpha=.2)
+    axes[0].legend(); finish(fig,'it_capacity_sensitivity')
+    if plot_convergence:
+        fig,ax=plt.subplots(figsize=(8,4.5),layout='constrained')
+        for _,row in summary.iterrows():
+            path=row.get('evaluations_csv')
+            if pd.isna(path) or not _output_path(path).is_file(): continue
+            curve=_feasible_penalty_history(_output_path(path))
+            if not curve.empty:
+                ax.step(curve.elapsed_seconds/60,curve.NPV_over_PV_CAPEX_system.cummax(),where='post',
+                    label=f"{row.requested_it_capacity_mw:g} MW IT")
+        ax.set(xlabel='Elapsed optimization time [min]',ylabel='Best evaluated feasible NPV / PV(CAPEX) [-]')
+        ax.grid(alpha=.2)
+        if ax.lines: ax.legend()
+        else: ax.text(.5,.5,'No feasible evaluations saved',ha='center',transform=ax.transAxes)
+        finish(fig,'it_convergence')
+    summary.attrs['figure_directory']=str(report)
+    return summary
 
 
 def _feasible_penalty_history(path):
@@ -523,12 +740,15 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
     evaluation-level validation; final summary values require final recovery.
     """
     import pandas as pd
-    directory=_output_path(batch_directory)
+    directory=_output_path(resolve_result_path(batch_directory))
     summary=pd.read_csv(directory/'summary.csv')
+    for column in ('run_directory','evaluations_csv'):
+        if column in summary:
+            summary[column]=summary[column].map(lambda p: str(resolve_result_path(p,directory)) if pd.notna(p) else p)
     if save_figures:
         import matplotlib.pyplot as plt
-        report=_output_path(directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
-        report.mkdir()
+        report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+        report.mkdir(parents=True)
         ordered=summary.sort_values('joint_penalty_epsilon')
         for name,column,label in (
             ('penalty_comparison','NPV_over_PV_CAPEX_system','Best recovered feasible NPV / discounted lifetime CAPEX [-]'),
@@ -543,7 +763,7 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
         for _,row in summary.iterrows():
             path=row.get('evaluations_csv')
             if pd.isna(path): continue
-            path=_output_path(path)
+            path=_output_path(resolve_result_path(path,directory))
             if not path.exists():
                 # Support moving the complete batch to another parent directory.
                 candidates=list(directory.glob('epsilon_'+f"{row.joint_penalty_epsilon:.12g}".replace('.','p')+'/*/evaluations.csv'))
@@ -568,13 +788,16 @@ def load_joint_penalty_scenarios(batch_directory,save_figures=False):
 def load_joint_revenue_scenarios(batch_directory,save_figures=False):
     """Plot a saved batch summary, using only saved values and objective labels."""
     import pandas as pd
-    directory=_output_path(batch_directory)
+    directory=_output_path(resolve_result_path(batch_directory))
     summary=pd.read_csv(directory/'summary.csv')
+    for column in ('run_directory','evaluations_csv'):
+        if column in summary:
+            summary[column]=summary[column].map(lambda p: str(resolve_result_path(p,directory)) if pd.notna(p) else p)
     columns=('unpenalized_objective','NPV_system','it_capacity_mw')
     if save_figures and all(k in summary for k in columns):
         import matplotlib.pyplot as plt
-        report=directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8])
-        report.mkdir()
+        report=output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8])
+        report.mkdir(parents=True)
         fig,axes=plt.subplots(1,3,figsize=(13,4),layout='constrained')
         for objective,group in summary.groupby('objective',dropna=False):
             group=group.sort_values('revenue_eur_per_mwh_it')
@@ -627,13 +850,14 @@ def save_financial_tables(best, directory):
 def load_joint_hpp_dc_sizing(run_dir,save_figures=False):
     """Read saved outputs; optional figures use a fresh subfolder, never run EMS/EGO."""
     import pandas as pd
-    directory=_output_path(run_dir)
+    directory=_output_path(resolve_result_path(run_dir))
     result=json.loads((directory/'result.json').read_text(encoding='utf8'))
+    result['run_directory']=str(directory)
     history=pd.read_csv(directory/'evaluations.csv')
     if save_figures:
         import matplotlib.pyplot as plt
-        report=_output_path(directory/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
-        report.mkdir()
+        report=_output_path(output_directory(directory)/('figures_'+datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]))
+        report.mkdir(parents=True)
         valid=history[history['status'].isin(['FEASIBLE','BELOW_TARGET'])].copy()
         if not valid.empty:
             fig,axes=plt.subplots(1,2,figsize=(11,4),layout='constrained')

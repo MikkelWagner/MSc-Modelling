@@ -6,6 +6,7 @@ and end-of-year operating cash flows. Replacement purchases at year y serve
 years y+1 onward. No purchase occurs at the terminal project boundary.
 """
 
+from hydesign.thesis_paths import results_path, resolve_result_path
 from copy import deepcopy
 import hashlib
 import json
@@ -46,6 +47,47 @@ VECTOR_OUTPUTS = tuple("CAPEX_" + asset + "_vec" for asset in ASSETS) + (
     "cumulative_discounted_cashflow_vec",
 )
 OUTPUT_NAMES = SCALAR_OUTPUTS + VECTOR_OUTPUTS
+
+
+def delivered_hpp_lcoe(finance, served_facility_energy_mwh):
+    """Report EUR/MWh from saved, validated lifetime finance (no model solve).
+
+    Reuse technology investment vectors, including phased CAPEX and battery
+    replacement, exactly once. OPEX and net terminal residual are allocated
+    from the integrated vectors using their raw HPP shares, as these cash flows
+    are linear in the corresponding raw costs. Exclude DC costs and income tax.
+    The current model repeats the dispatched year without degradation; energy
+    occurs at years 1..T and is discounted, never inflated. This is distinct
+    from the existing annualized-cost / annual-delivery indicator.
+    """
+    f, inputs, assumptions = finance['outputs'], finance['inputs'], finance['assumptions']
+    years = np.asarray(f['finance_years'], dtype=float)
+    horizon = assumptions['hpp_economic_lifetime_years']
+    if not np.array_equal(years, np.arange(horizon + 1)):
+        raise ValueError('Saved finance years do not match the project lifetime')
+    energy = float(served_facility_energy_mwh)
+    if not np.isfinite(energy) or energy <= 0:
+        raise ValueError('Delivered LCOE requires positive finite facility energy in MWh/year')
+    hpp_capex = sum(float(inputs['CAPEX_' + a]) for a in ('w', 's', 'b', 'sh'))
+    hpp_opex = sum(float(inputs['OPEX_' + a]) for a in ('w', 's', 'b', 'sh'))
+    capex = sum(float(inputs[k]) for k in CAPEX_INPUTS)
+    opex = sum(float(inputs[k]) for k in OPEX_INPUTS)
+    def vector(name):
+        v = np.asarray(f[name], dtype=float)
+        if v.shape != years.shape or not np.isfinite(v).all():
+            raise ValueError('Invalid saved financial vector: ' + name)
+        return v
+    investment = sum(vector('CAPEX_' + a + '_vec') for a in ('w', 's', 'b', 'sh'))
+    operating = vector('OPEX_system_vec') * (hpp_opex / opex if opex else 0.)
+    residual = vector('residual_value_vec') * (hpp_capex / capex if capex else 0.)
+    discount = (1 + assumptions['project_discount_rate']) ** years
+    pv_cost = float(np.sum((investment + operating - residual) / discount))
+    pv_energy = float(np.sum(energy / discount[1:]))
+    return dict(LCOE_delivered_EUR_per_MWh=pv_cost / pv_energy,
+                HPP_lifetime_cost_PV_EUR=pv_cost, delivered_energy_PV_MWh=pv_energy,
+                CAPEX_hpp_EUR=hpp_capex, CAPEX_dc_EUR=capex - hpp_capex,
+                served_facility_energy_mwh=energy,
+                lcoe_status='AVAILABLE', lcoe_method='discounted HPP costs / discounted facility delivery; years 1..T, no degradation')
 
 
 def _number(value, name, *, integer=False):
@@ -267,7 +309,7 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     best, old_config = saved["best"], saved["configuration"]
     if not best:
         raise ValueError("Saved run has no validated best design")
-    archive = _output_path(best["dispatch_path"])
+    archive = _output_path(resolve_result_path(best["dispatch_path"], result_path.parent))
     if not archive.exists():
         archive = _output_path(result_path.parent / "evaluations" / archive.name)
     if hashlib.sha256(archive.read_bytes()).hexdigest() != best["dispatch_sha256"]:
@@ -338,7 +380,7 @@ def validate_saved_assembly_finance(case, config_path):
 
     result_path = _output_path(case['saved_result'])
     best = json.loads(result_path.read_text(encoding='utf8'))['best']
-    path = _output_path(best['dispatch_path'])
+    path = _output_path(resolve_result_path(best['dispatch_path'], result_path.parent))
     if not path.exists():
         path = result_path.parent / 'evaluations' / path.name
     with np.load(path, allow_pickle=False) as archive:
@@ -358,7 +400,7 @@ def validate_saved_assembly_finance(case, config_path):
                 hourly['charge_mw'], hourly['discharge_mw'], hourly['served_firm_it_mw'],
                 hourly['unserved_firm_it_mw'], hourly['unserved_facility_mw'], best['solver_status'])
 
-    directory = _output_path(ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing'/(
+    directory = _output_path(results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')/(
         'finance_validation_' + datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_') + uuid4().hex[:8]))
     directory.mkdir(parents=True)
     model = hpp_model_simple_datacenter_joint_hpp_dc_sizing(

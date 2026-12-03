@@ -1,4 +1,5 @@
 """Joint objective/recovery tests; opt-in --integration and --smoke use CPLEX."""
+from hydesign.thesis_paths import results_path
 from copy import deepcopy
 import hashlib
 import json
@@ -19,7 +20,8 @@ CONFIG=runner.ROOT/'hydesign/examples/thesis_simple_datacenter/simple_datacenter
 
 
 def configuration():
-    cfg=runner.prepare_configuration(CONFIG,dict(reliability_target=.7,pue=1.15,
+    # Historical rational tests must not inherit the current production penalty.
+    cfg=runner.prepare_configuration(CONFIG,dict(adapter.JOINT_DEFAULTS,reliability_target=.7,pue=1.15,
         joint_sizing_objective=adapter.ANNUAL_OBJECTIVE))
     for name in ('Nwt','solar_MW [MW AC]','b_P [MW]','b_E_h [h]'):
         cfg['variables'][name]['var_type']='design'
@@ -35,7 +37,7 @@ class JointTests(unittest.TestCase):
         self.cfg=configuration()
         # Ranking fixtures must not depend on the user's current YAML revenue scenario.
         self.cfg['datacenter_firm_revenue_per_mwh_it']=4000
-        self.parent=(runner.ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing').resolve()
+        self.parent=(runner.results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')).resolve()
         self.directory=self.parent/('test_'+uuid4().hex)
         self.directory.mkdir(parents=True)
         def cleanup():
@@ -449,7 +451,7 @@ class JointTests(unittest.TestCase):
             fallback=adapter.invalid_objective(b,target)
             self.assertTrue(np.isfinite(fallback))
             self.assertLess(fallback,adapter.objective_values(lower,8760,target,b)['penalized_annual_value'])
-        passed=runner.prepare_configuration(CONFIG,dict(joint_penalty_scaling='reference_revenue',joint_penalty_gamma=.4))
+        passed=runner.prepare_configuration(CONFIG,dict(joint_penalty_mode='rational',joint_penalty_scaling='reference_revenue',joint_penalty_gamma=.4))
         inputs=runner.physical_inputs(CONFIG,passed,self.directory)
         self.assertEqual(inputs['joint_penalty_scaling'],'reference_revenue')
         self.assertEqual(inputs['joint_penalty_gamma'],.4)
@@ -625,15 +627,69 @@ class JointTests(unittest.TestCase):
             if cell['cell_type']=='code': compile(''.join(cell['source']),'notebook','exec')
         with contextlib.redirect_stdout(io.StringIO()): exec(''.join(notebook['cells'][1]['source']),namespace)
         cfg=namespace['config'];pue=cfg['pue']
-        self.assertEqual(namespace['run_mode'],'penalty_batch')
-        self.assertEqual(namespace['penalty_epsilons'],[.02,.05,.1,.2,.35,.7])
+        self.assertEqual(namespace['run_mode'],'single')
+        self.assertEqual(cfg['joint_penalty_mode'],'linear')
+        self.assertEqual(cfg['joint_penalty_coefficient'],adapter.LINEAR_PENALTY_COEFFICIENT)
         self.assertEqual(namespace['revenue_scenarios'],[800])
         self.assertEqual(cfg['reliability_target'],.999)
-        for key,value in dict(hpp_sizing_time_limit_seconds=1800,n_procs=2,n_doe=16,n_clusters=2,npred=10000,n_seed=0).items():
-            self.assertEqual(cfg[key],value)
-        for key,value in {'Nwt':[10,60],'solar_MW [MW AC]':[50,250],'b_P [MW]':[20,80],
-                          'b_E_h [h]':[7,15],adapter.IT_NAME:[15/pue,30/pue]}.items():
-            self.assertEqual(cfg['variables'][key]['limits'],value)
+        for key in ('joint_penalty_gamma','joint_penalty_A','joint_penalty_lambda','joint_penalty_epsilon'):
+            self.assertNotIn(key,adapter.penalty_parameters(cfg))
+
+    def test_ei_runner_selection_metadata_physical_inputs_and_loading(self):
+        import time
+        from hydesign import Parallel_EGO as native, Parallel_EGO_ei as alternative
+        for enabled in (None,False,True):
+            cfg=dict(self.cfg,hpp_sizing_output_dir=str(self.directory))
+            cfg.pop('ego_update_ei_incumbent',None)
+            if enabled is not None: cfg['ego_update_ei_incumbent']=enabled
+            seen=[]
+            def phase(name,request,configuration,directory):
+                seen.append(name)
+                self.assertNotIn('ego_update_ei_incumbent',request['physical_inputs'])
+                if name=='search':
+                    runner._worker(request)  # Real selection and recorder-saving path, fake driver only.
+                elif name=='recover':
+                    runner.write_evaluation_history([],directory/'evaluations.csv',time.time())
+                    adapter.write_json_atomic(directory/'result.json',dict(
+                        configuration=configuration,run_directory=str(directory),best=None,recovery_complete=True,
+                        final_status='NO_VALIDATED_FEASIBLE_SOLUTION_FOUND',evaluated_designs=0))
+                return dict(termination_reason='NORMAL_EXIT',started_at=time.time(),optimization_seconds=0.)
+            driver=SimpleNamespace(run=lambda:None,recorder=dict(time=[],yopt=[]))
+            with patch.object(runner,'_run_phase',side_effect=phase), \
+                    patch.object(native,'EfficientGlobalOptimizationDriver',return_value=driver) as original, \
+                    patch.object(alternative,'EfficientGlobalOptimizationDriver',return_value=driver) as updated:
+                result=runner.run_native_joint_hpp_dc_sizing(CONFIG,cfg)
+            self.assertEqual(seen,['search','recover','report'])
+            self.assertEqual(original.call_count,0 if enabled else 1)
+            self.assertEqual(updated.call_count,1 if enabled else 0)
+            if enabled: self.assertTrue(updated.call_args.kwargs['ego_update_ei_incumbent'])
+            else: self.assertNotIn('ego_update_ei_incumbent',original.call_args.kwargs)
+            p=runner._output_path(result['run_directory'])
+            saved=json.loads((p/'configuration.json').read_text())
+            module='hydesign.Parallel_EGO_ei' if enabled else 'hydesign.Parallel_EGO'
+            self.assertEqual(saved['ego_module'],module)
+            expected=hashlib.sha256((runner.ROOT/(module.replace('.','/')+'.py')).read_bytes()).hexdigest()
+            self.assertEqual(saved['ego_sha256'],expected)
+            self.assertEqual(saved['native_ego_sha256'],hashlib.sha256(Path(native.__file__).read_bytes()).hexdigest())
+            loaded,history=runner.load_joint_hpp_dc_sizing(p)
+            self.assertEqual(loaded['ego_module'],module)
+            self.assertEqual(loaded['ego_sha256'],expected)
+            self.assertEqual(loaded['configuration']['ego_update_ei_incumbent'],bool(enabled))
+            self.assertTrue(history.empty)
+            self.assertTrue((p/'native_recorder_joint_hpp_dc_sizing.json').is_file())
+
+    def test_ei_configuration_and_notebook_default(self):
+        import contextlib
+        import io
+        for invalid in ('False',0,1,None):
+            with self.assertRaises(ValueError):
+                runner.prepare_configuration(CONFIG,dict(ego_update_ei_incumbent=invalid))
+        self.assertFalse(runner.prepare_configuration(CONFIG)['ego_update_ei_incumbent'])
+        notebook=json.loads((runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_financial_sizing.ipynb').read_text(encoding='utf8'))
+        namespace={}
+        with contextlib.redirect_stdout(io.StringIO()): exec(''.join(notebook['cells'][1]['source']),namespace)
+        self.assertIs(namespace['ego_update_ei_incumbent'],False)
+        self.assertIs(namespace['config']['ego_update_ei_incumbent'],False)
 
     def test_revenue_batch_retains_prior_results_after_interruption(self):
         import pandas as pd
@@ -650,7 +706,7 @@ class JointTests(unittest.TestCase):
 def integration():
     """Real 8760-hour parity and variable-demand checks, including reference battery."""
     cfg=configuration()
-    directory=runner._output_path(runner.ROOT/'hpp_sizing_runs/joint_hpp_dc_sizing'/('validation_'+uuid4().hex[:8]))
+    directory=runner._output_path(runner.results_path('optimization/hpp_sizing_runs/joint_hpp_dc_sizing')/('validation_'+uuid4().hex[:8]))
     directory.mkdir(parents=True)
     inputs=runner.physical_inputs(CONFIG,cfg,directory)
     rows=[]

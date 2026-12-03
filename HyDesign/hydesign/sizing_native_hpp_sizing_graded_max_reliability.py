@@ -4,6 +4,7 @@ Strict final recovery, physical inputs and plotting are imported unchanged.
 Process containment is specific to this workflow and uses wall-clock deadlines. Entry points are explicit copies because the existing
 runner binds its worker module/adapter internally; no modules are monkeypatched.
 """
+from hydesign.thesis_paths import results_path, output_directory
 from copy import deepcopy
 from datetime import datetime, timezone
 import csv
@@ -62,7 +63,7 @@ def prepare_configuration(config_path, overrides=None):
     # New keys are adapter-only; never require changes in the shared base
     # configuration loader or YAML format.
     cost_aware_requested = {k: requested.pop(k) for k in COST_AWARE_DEFAULTS if k in requested}
-    requested.setdefault("hpp_sizing_output_dir", str(ROOT/"hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability"))
+    requested.setdefault("hpp_sizing_output_dir", str(results_path('optimization/hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability')))
     cfg = _prepare_configuration(config_path, requested)
     cfg.setdefault("hpp_sizing_rejection_mode", "graded")
     cfg.setdefault("hpp_sizing_lcoe_ref", 100.0)
@@ -236,7 +237,7 @@ def run_native_hpp_sizing(config_path, overrides=None):
     """Independent deadlines for native EGO, cleanup and saved-dispatch recovery."""
     from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_base import write_json_atomic
     config = prepare_configuration(config_path,overrides)
-    run_dir = _output_path(Path(config['hpp_sizing_output_dir'])/(
+    run_dir = _output_path(output_directory(config['hpp_sizing_output_dir'])/(
         datetime.now(timezone.utc).strftime('%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]+'_hpp_sizing_graded_max_reliability'))
     (run_dir/'evaluations').mkdir(parents=True)
     inputs = physical_inputs(config_path,config,run_dir)
@@ -374,7 +375,7 @@ def run_lcoe_reliability_experiment(config_path,overrides,reliability_targets,ou
         cases.append(dict(reliability_target=target,folder='reliability_'+label))
     if not cases or len({c['folder'] for c in cases})!=len(cases):
         raise ValueError('Provide nonempty distinct targets')
-    directory=_output_path(Path(output_dir)/(
+    directory=_output_path(output_directory(output_dir)/(
         datetime.now(timezone.utc).strftime('experiment_%Y%m%d_%H%M%SZ_')+uuid4().hex[:8]+'_graded_max_reliability'))
     directory.mkdir(parents=True,exist_ok=False)
     physical=physical_inputs(config_path,config,directory)

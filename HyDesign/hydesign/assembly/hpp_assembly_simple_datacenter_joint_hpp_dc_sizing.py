@@ -1,6 +1,6 @@
 """Joint capacity adapter: unchanged maximum-reliability EMS and asset economics.
 
-The actual EGO output is J = selected economic objective - rational penalty.
+The actual EGO output is J = selected economic objective - reliability penalty.
 Native EGO maximizes this custom output by training its surrogate on -J.
 Economic bounds and penalty calibration are fixed over the complete domain.
 """
@@ -35,6 +35,13 @@ RATIO_OBJECTIVE = 'NPV_over_PV_CAPEX_system'
 OBJECTIVES = {ANNUAL_OBJECTIVE: (SCORE_NAME, 'EUR/year'),
               NPV_OBJECTIVE: ('penalized_NPV_system [EUR]', 'EUR'),
               RATIO_OBJECTIVE: ('penalized_NPV_over_PV_CAPEX_system [-]', '-')}
+
+# Freeze the one-excess-hour penalty of the saved 800 EUR/MWh IT reference:
+# 20261129_000103Z_54b62c0f_joint_hpp_dc_sizing (1076 evaluations).
+# Scale = 0.14945016553453686; A=2, lambda=1e-9, epsilon=.01.
+# k = scale * (2e-9/(2+1e-9) + .01), in NPV/PV CAPEX units per hour.
+# This constant is NEVER recalculated from current design/economic bounds.
+LINEAR_PENALTY_COEFFICIENT = 0.0014945018047955341
 
 
 def selected_objective(config):
@@ -86,7 +93,8 @@ def lifetime_bounds(config, variables):
     lower = -factor*(costs_pv+component.tax_rate*reference_revenue)
     upper = factor*(reference_revenue+np.sum(hi['residual_value_vec']/discount))
     capex_min,capex_max = lo['CAPEX_PV_system'],hi['CAPEX_PV_system']
-    reference_capex = config.get('joint_reference_pv_capex_eur')
+    linear = config.get('joint_penalty_mode') == 'linear'
+    reference_capex = None if linear else config.get('joint_reference_pv_capex_eur')
     if reference_capex is None: reference_capex = capex_max
     if (isinstance(reference_capex,bool) or not np.isfinite(reference_capex) or reference_capex<=0
             or not np.isfinite([lower,upper,capex_min,capex_max,reference_revenue]).all()):
@@ -94,8 +102,8 @@ def lifetime_bounds(config, variables):
     mode = selected_objective(config)
     if mode == RATIO_OBJECTIVE and capex_min <= 0:
         raise ValueError('Ratio sizing requires a strictly positive lower-domain discounted CAPEX; check cost inputs and minimum capacities')
-    penalty = config.get('joint_penalty_gamma',JOINT_DEFAULTS['joint_penalty_gamma']) * reference_revenue / config.get('joint_penalty_A',JOINT_DEFAULTS['joint_penalty_A'])
-    if not np.isfinite(penalty) or penalty<=0:
+    penalty = (0. if linear else config.get('joint_penalty_gamma',JOINT_DEFAULTS['joint_penalty_gamma']) * reference_revenue / config.get('joint_penalty_A',JOINT_DEFAULTS['joint_penalty_A']))
+    if not linear and (not np.isfinite(penalty) or penalty<=0):
         raise ValueError('Lifetime penalty scaling requires positive reference IT revenue')
     result = dict(joint_sizing_objective=mode, objective_units=OBJECTIVES[mode][1],
         reference_revenue_pv_eur=reference_revenue, reference_capex_pv_eur=float(reference_capex),
@@ -107,6 +115,10 @@ def lifetime_bounds(config, variables):
         objective_penalty_scale=float(penalty/reference_capex if mode==RATIO_OBJECTIVE else penalty),
         financial_penalty_scaling='reference_revenue_pv',
         reference_capex_method='upper_design_bounds' if config.get('joint_reference_pv_capex_eur') is None else 'configured')
+    if linear:
+        result.update(objective_penalty_scale=linear_penalty_coefficient(config),
+            npv_penalty_scale_eur=None, financial_penalty_scaling='fixed_revenue_coefficient',
+            reference_capex_method='upper_design_bounds')
     if not all(np.isfinite(v) for v in result.values() if isinstance(v,(int,float))):
         raise ValueError('Nonfinite lifetime objective or penalty scale')
     return result
@@ -117,6 +129,21 @@ JOINT_DEFAULTS = dict(joint_penalty_mode='rational', joint_penalty_A=2.,
 
 
 def penalty_parameters(config):
+    if config.get('joint_penalty_mode') == 'linear':
+        if selected_objective(config) != RATIO_OBJECTIVE:
+            raise ValueError('Linear joint penalty coefficient is in NPV/PV CAPEX units per hour; '
+                             'use NPV_over_PV_CAPEX_system, or explicit rational mode for monetary objectives')
+        coefficient = config.get('joint_penalty_coefficient', LINEAR_PENALTY_COEFFICIENT)
+        if isinstance(coefficient,bool) or not np.isfinite(coefficient) or coefficient <= 0:
+            raise ValueError('joint_penalty_coefficient must be finite and positive')
+        params = dict(joint_penalty_mode='linear',joint_penalty_scaling='fixed_revenue_coefficient',
+            joint_penalty_coefficient=float(coefficient))
+        for key in ('joint_economic_bound_factor','joint_value_scale_factor'):
+            value=config.get(key,JOINT_DEFAULTS[key])
+            if isinstance(value,bool) or not np.isfinite(value) or value < 1:
+                raise ValueError(f'{key} must be finite and >= 1')
+            params[key]=value
+        return params
     params = {key:config.get(key, value) for key,value in JOINT_DEFAULTS.items()}
     if params['joint_penalty_mode'] != 'rational':
         raise ValueError('Only the rational joint penalty is supported')
@@ -131,6 +158,14 @@ def penalty_parameters(config):
     if params['joint_penalty_scaling']=='economic_bound' and rational_penalty(1, params) <= 1 + 1e-8:
         raise ValueError('Require P(1) > 1 to guarantee feasible-over-infeasible ranking')
     return params
+
+
+def linear_penalty_coefficient(config):
+    """Actual dimensionless-objective penalty per excess hour; only k and price."""
+    rate = config['datacenter_firm_revenue_per_mwh_it']
+    if isinstance(rate,bool) or not np.isfinite(rate) or rate < 0:
+        raise ValueError('IT revenue assumption must be finite and nonnegative')
+    return float(config.get('joint_penalty_coefficient',LINEAR_PENALTY_COEFFICIENT)*rate/800.)
 
 
 def rational_penalty(excess, params):
@@ -178,6 +213,10 @@ def economic_bounds(config, variables):
         reference_revenue_eur_per_year=reference, penalty_scale_eur_per_year=penalty_scale, **params)
     if selected_objective(config) != ANNUAL_OBJECTIVE:
         result.update(lifetime_bounds(config,variables))
+    if params['joint_penalty_mode']=='linear':
+        result.update(datacenter_firm_revenue_per_mwh_it=rate,
+            effective_penalty_per_excess_hour=linear_penalty_coefficient(config),
+            penalty_scale_eur_per_year=None)
     return result
 
 
@@ -205,6 +244,23 @@ def objective_values(economics, lolh, reliability_target, bounds):
         raise ValueError('Economics outside full-domain bounds; not clipped')
     allowed = int(np.floor((1-reliability_target)*8760+1e-9))
     excess = max(0,int(lolh)-allowed)
+    if bounds.get('joint_penalty_mode')=='linear':
+        mode=selected_objective(bounds)
+        selected_value=economic_objective(economics,mode)
+        if not bounds['objective_lower_bound']-1e-6 <= selected_value <= bounds['objective_upper_bound']+1e-6:
+            raise ValueError('Financial objective outside full-domain bounds')
+        penalty=linear_penalty_coefficient(bounds)*excess
+        score=selected_value-penalty
+        if not np.isfinite([penalty,score]).all():
+            raise ValueError('Nonfinite linear objective')
+        return dict(net_annual_value_system=value,
+            # No monetary equivalent is implied by a dimensionless search penalty.
+            reliability_penalty_eur_per_year=None,penalized_annual_value=None,
+            normalized_annual_value=(value+bounds['cost_upper_bound_eur_per_year'])/
+                (bounds['revenue_upper_bound_eur_per_year']+bounds['cost_upper_bound_eur_per_year']),
+            normalized_reliability_penalty=None,max_failed_hours=allowed,excess_failed_hours=excess,
+            unpenalized_objective=selected_value,reliability_penalty=penalty,
+            penalized_objective=score,ego_objective_score=score,ego_minimization_target=-score)
     penalty_scale = bounds.get('penalty_scale_eur_per_year',bounds['value_scale_eur_per_year'])
     penalty = penalty_scale*rational_penalty(excess,bounds)
     objective = value-penalty
@@ -234,6 +290,9 @@ def objective_values(economics, lolh, reliability_target, bounds):
 
 def invalid_objective(bounds, target):
     allowed = int(np.floor((1-target)*8760+1e-9))
+    if bounds.get('joint_penalty_mode')=='linear':
+        worst=linear_penalty_coefficient(bounds)*(8760-allowed)
+        return float(bounds['objective_lower_bound']-worst-max(1.,.01*worst))
     scale = bounds.get('penalty_scale_eur_per_year',bounds['value_scale_eur_per_year'])
     if selected_objective(bounds) != ANNUAL_OBJECTIVE:
         scale = bounds['objective_penalty_scale']
@@ -346,7 +405,11 @@ class hpp_model_simple_datacenter_joint_hpp_dc_sizing(PhysicalModel):
             score=float(self.outputs[-1]),objective=selected_objective(self.sim_pars),
             objective_units=OBJECTIVES[selected_objective(self.sim_pars)][1],
             joint_penalty_scaling=self.bounds['joint_penalty_scaling'],
-            joint_penalty_gamma=self.bounds['joint_penalty_gamma'],
+            joint_penalty_gamma=self.bounds.get('joint_penalty_gamma'),
+            joint_penalty_mode=self.bounds['joint_penalty_mode'],
+            joint_penalty_coefficient=self.bounds.get('joint_penalty_coefficient'),
+            effective_penalty_per_excess_hour=self.bounds.get('effective_penalty_per_excess_hour'),
+            datacenter_firm_revenue_per_mwh_it=self.sim_pars['datacenter_firm_revenue_per_mwh_it'],
             reference_revenue_eur_per_year=self.bounds['reference_revenue_eur_per_year'],
             penalty_scale_eur_per_year=self.bounds['penalty_scale_eur_per_year'],
             it_capacity_mw=design[-1] if len(design)==12 else None,

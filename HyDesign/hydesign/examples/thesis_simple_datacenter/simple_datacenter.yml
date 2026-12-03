@@ -139,18 +139,13 @@ phasing_CAPEX: [1.0] # Relative payment shares, normalized as in native HyDesign
 # Joint sizing only; other HPP sizing workflows keep their own objective selection.
 # Options: NPV_over_PV_CAPEX_system, NPV_system, net_annual_value_system.
 joint_sizing_objective: NPV_over_PV_CAPEX_system
-# Fixed denominator for the ratio SEARCH penalty, not for reported project NPV/CAPEX.
-# null uses discounted lifetime CAPEX at the configured upper design bounds.
-# A positive EUR override uses the same reference for every candidate in the run.
+# Legacy rational-mode option only; ignored by the linear penalty.
 joint_reference_pv_capex_eur: null
-# Existing runner defaults, now explicit. Financial modes use PV reference revenue;
-# joint_penalty_scaling selects the unchanged annual-value penalty only.
-joint_penalty_scaling: reference_revenue
-joint_penalty_mode: rational
-joint_penalty_gamma: 0.25
-joint_penalty_A: 2.0
-joint_penalty_lambda: 3.0
-joint_penalty_epsilon: 0.0001
+# NPV/PV CAPEX units per excess failed hour, calibrated at 800 EUR/MWh IT.
+# Fixed from run 20261129_000103Z_54b62c0f; actual slope = coefficient * price/800.
+# Monetary objectives require explicit rational mode (different units).
+joint_penalty_mode: linear
+joint_penalty_coefficient: 0.0014945018047955341
 joint_economic_bound_factor: 1.0
 joint_value_scale_factor: 1.0
 
@@ -160,7 +155,7 @@ joint_value_scale_factor: 1.0
 hpp_sizing_time_limit_seconds: 3600
 hpp_sizing_max_unique_evaluations: null # Optional equal-evaluation comparison cap, e.g. 216
 hpp_sizing_site: Denmark_good_solar
-hpp_sizing_output_dir: ./hpp_sizing_runs
+hpp_sizing_output_dir: optimization/hpp_sizing_runs  # Relative to outer results/, independent of cwd.
 optimization_method: feasibility_aware # Or native_ego for the unchanged baseline search
 # Shared sampling, iteration, parallelism and random-seed settings.
 n_procs: 2

@@ -4,6 +4,7 @@ Imports the existing process containment, configuration, history and plotting
 helpers unchanged. The worker, adapter, recovery and experiment entry points
 are explicitly separate; no original module bindings are replaced.
 """
+from hydesign.thesis_paths import results_path, output_directory, resolve_result_path
 from copy import deepcopy
 from datetime import datetime, timezone
 import csv
@@ -37,7 +38,7 @@ def prepare_configuration(config_path, overrides=None):
     requested.setdefault("ems_kappa_max_reliability", .10)
     requested.setdefault("ems_mip_gap_max_reliability", 1e-4)
     requested.setdefault("ems_seed_max_reliability", 0)
-    requested.setdefault("hpp_sizing_output_dir", str(ROOT/"hpp_sizing_runs/lcoe_reliability_frontier_max_reliability"))
+    requested.setdefault("hpp_sizing_output_dir", str(results_path('optimization/hpp_sizing_runs/lcoe_reliability_frontier_max_reliability')))
     cfg = _prepare_configuration(config_path, requested)
     cfg.pop("battery_power_fluctuation_penalty", None)
     cfg["dispatch_policy"] = "maximum_availability"
@@ -136,7 +137,7 @@ def independently_validate(records, inputs, run_dir, objective='minimize_lcoe'):
             errors.append(dict(design=record['design'],error=str(exc)))
     for value, record in sorted(ranked,key=lambda item:item[0]):
         try:
-            path = Path(record['dispatch_path'])
+            path = resolve_result_path(record['dispatch_path'], run_dir)
             if hashlib.sha256(path.read_bytes()).hexdigest() != record['dispatch_sha256']:
                 raise ValueError('Dispatch archive checksum mismatch')
             with np.load(path,allow_pickle=False) as archive:
@@ -204,7 +205,7 @@ def run_native_hpp_sizing(config_path, overrides=None):
     """Notebook entry point: configure, supervise native EGO, recover and validate."""
     from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_base import write_json_atomic
     config = prepare_configuration(config_path, overrides)
-    run_dir = _output_path(Path(config["hpp_sizing_output_dir"]) / (
+    run_dir = _output_path(output_directory(config["hpp_sizing_output_dir"]) / (
         datetime.now().strftime("%Y%m%d_%H%M%S") + "_" + uuid4().hex[:8] + "_hpp_sizing_base_max_reliability"))
     (run_dir / "evaluations").mkdir(parents=True)
     inputs = physical_inputs(config_path, config, run_dir)
@@ -275,7 +276,7 @@ def run_lcoe_reliability_experiment(config_path, overrides, reliability_targets,
         cases.append({"reliability_target": target, "folder": "reliability_" + label})
     if not cases or len({c["folder"] for c in cases}) != len(cases):
         raise ValueError("Provide nonempty distinct targets (at least 0.001 percentage point apart)")
-    directory = _output_path(Path(output_dir) / (
+    directory = _output_path(output_directory(output_dir) / (
         datetime.now(timezone.utc).strftime("experiment_%Y%m%d_%H%M%SZ_") + uuid4().hex[:8] + "_max_reliability"))
     directory.mkdir(parents=True, exist_ok=False)
     physical = physical_inputs(config_path, config, directory)

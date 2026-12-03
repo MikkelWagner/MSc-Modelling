@@ -1,5 +1,6 @@
 """Baseline interface/process checks; --integration runs timed and normal CPLEX cases."""
 
+from hydesign.thesis_paths import results_path
 from copy import deepcopy
 from contextlib import contextmanager
 import hashlib
@@ -27,7 +28,7 @@ CONFIG = ROOT / "hydesign/examples/thesis_simple_datacenter/simple_datacenter.ym
 
 @contextmanager
 def scratch_directory():
-    parent = (ROOT / "hpp_sizing_runs").resolve()
+    parent = (results_path('optimization/hpp_sizing_runs')).resolve()
     parent.mkdir(exist_ok=True)
     directory = (parent / ("test_hpp_sizing_base_" + uuid4().hex)).resolve()
     assert directory.parent == parent and directory.name.startswith("test_hpp_sizing_base_")
@@ -471,7 +472,7 @@ def run_short_notebook():
                                accepted["annualized_cost_hpp"].min(), rtol=1e-9)
     config = execution.read_configuration(CONFIG)
     config.update(facility_load_mw=10, reliability_target=.99, hpp_sizing_time_limit_seconds=120,
-                  hpp_sizing_output_dir=str(ROOT / "hpp_sizing_runs"), n_doe=2, n_procs=2,
+                  hpp_sizing_output_dir=str(results_path('optimization/hpp_sizing_runs')), n_doe=2, n_procs=2,
                   ems_threads=1, max_iter=0)
     config["variables"]["Nwt"].update(var_type="design", limits=[40, 42])
     normal = execution.run_native_hpp_sizing(CONFIG, config)

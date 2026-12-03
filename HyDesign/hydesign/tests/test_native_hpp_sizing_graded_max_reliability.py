@@ -3,6 +3,7 @@
 python -B -m unittest hydesign.tests.test_native_hpp_sizing_graded_max_reliability -v
 python -B -m hydesign.tests.test_native_hpp_sizing_graded_max_reliability --smoke
 """
+from hydesign.thesis_paths import results_path
 import json
 from pathlib import Path
 import shutil
@@ -84,7 +85,7 @@ class PenaltyTests(unittest.TestCase):
 
 class AdapterTests(unittest.TestCase):
     def setUp(self):
-        parent = runner.ROOT/'hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability'
+        parent = runner.results_path('optimization/hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability')
         parent.mkdir(parents=True,exist_ok=True)
         # Match the existing tests: tempfile's private Windows ACL is not
         # accessible to this workspace's sandbox identity.
@@ -245,7 +246,7 @@ def smoke_experiment():
                   max_iter=1,min_conv_iter=100,npred=200,n_seed=0,
                   hpp_sizing_rejection_mode='graded',hpp_sizing_lcoe_ref=100.,hpp_sizing_penalty_gamma=1.)
     directory=runner.run_lcoe_reliability_experiment(config_path,config,[.7,.9],
-        runner.ROOT/'hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability')
+        runner.results_path('optimization/hpp_sizing_runs/lcoe_reliability_frontier_graded_max_reliability'))
     import pandas as pd
     for label in ('070','090'):
         folder=directory/('reliability_'+label)

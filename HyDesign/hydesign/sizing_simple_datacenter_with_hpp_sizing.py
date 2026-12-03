@@ -7,6 +7,7 @@ running CPLEX calls are capped by remaining time, but model construction, native
 surrogate work, solver cleanup and final validation can overrun it.
 """
 
+from hydesign.thesis_paths import output_directory
 import argparse
 from concurrent.futures import ProcessPoolExecutor, as_completed
 import csv
@@ -421,7 +422,7 @@ def _run_hpp_sizing(config_path, overrides):
     os.environ["OPENMDAO_REPORTS"] = "0"
     os.environ["PYTHONDONTWRITEBYTECODE"] = "1"
     deadline = start + config["hpp_sizing_time_limit_seconds"]
-    directory = Path(config["hpp_sizing_output_dir"]).expanduser().resolve() / (
+    directory = output_directory(config["hpp_sizing_output_dir"]).expanduser().resolve() / (
         datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ") + "_" + uuid.uuid4().hex[:8] + "_with_hpp_sizing")
     directory.mkdir(parents=True, exist_ok=False)
     json_write(directory / "configuration_with_hpp_sizing.json", config)

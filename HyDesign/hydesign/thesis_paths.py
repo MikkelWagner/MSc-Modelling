@@ -89,3 +89,12 @@ def resolve_result_path(value, base=None):
     for path in candidates:
         if path.exists(): return path
     return original
+
+
+def _output_path(path):
+    """Allow nested experiment checkpoints beyond Windows' legacy 260-character limit."""
+    path = resolve_result_path(path).resolve()
+    value = str(path)
+    if os.name == "nt" and len(value) > 180 and not value.startswith("\\\\?\\"):
+        value = "\\\\?\\UNC\\" + value[2:] if value.startswith("\\\\") else "\\\\?\\" + value
+    return Path(value)

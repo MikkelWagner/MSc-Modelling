@@ -78,7 +78,9 @@ class RecordingEvaluator(native.ParallelEvaluator):
 class EITests(unittest.TestCase):
     def execute(self, module, enabled=None, mixed=False, controlled_uncertainty=False):
         RecordingEvaluator.instances.clear()
-        root=Path(native.__file__).resolve().parent.parent
+        from hydesign.thesis_paths import results_path
+        root=results_path("logs/ei_tests")
+        root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='hydesign_ei_',dir=root) as directory:
             assert Path(directory).resolve().parent==root
             inputs = toy_inputs(directory,mixed=mixed)
@@ -170,7 +172,9 @@ class EITests(unittest.TestCase):
         self.assertLess(evaluator.references[1][0,0],evaluator.references[0][0,0])
 
     def test_option_default_and_strict_boolean(self):
-        root=Path(native.__file__).resolve().parent.parent
+        from hydesign.thesis_paths import results_path
+        root=results_path("logs/ei_tests")
+        root.mkdir(parents=True, exist_ok=True)
         with tempfile.TemporaryDirectory(prefix='hydesign_ei_',dir=root) as directory:
             assert Path(directory).resolve().parent==root
             inputs=toy_inputs(directory)
@@ -183,7 +187,9 @@ class EITests(unittest.TestCase):
 
 def parallel_smoke():
     """Opt-in one-iteration toy run with the real native Windows process pools."""
-    root=Path(native.__file__).resolve().parent.parent
+    from hydesign.thesis_paths import results_path
+    root=results_path("logs/ei_tests")
+    root.mkdir(parents=True, exist_ok=True)
     with tempfile.TemporaryDirectory(prefix='hydesign_ei_',dir=root) as directory:
         assert Path(directory).resolve().parent==root
         inputs=toy_inputs(directory)

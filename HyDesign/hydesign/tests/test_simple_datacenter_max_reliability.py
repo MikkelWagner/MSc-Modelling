@@ -1,7 +1,6 @@
-"""Phase 1 tests; optional saved-design benchmark, with no EGO/assembly calls.
+"""Primary maximum-reliability EMS regression tests.
 
 python -m unittest hydesign.tests.test_simple_datacenter_max_reliability -v
-python -m hydesign.tests.test_simple_datacenter_max_reliability --benchmark
 """
 
 import json
@@ -159,123 +158,6 @@ class MaximumReliabilityTests(unittest.TestCase):
             self.assertAlmostEqual(r[-1]["battery_throughput_mwh"], 2 + 2 / .86)
 
 
-def benchmark_saved_designs(time_limit=30, case_names=None, include_sensitivity=True, threads=1):
-    """Reproducible, opt-in Phase 1 comparison; saves new timestamped artifacts.
-
-    Reads saved wind/PV arrays directly: no generation, cost, assembly or outer
-    optimization is rerun. Original solver helpers are imported unchanged to
-    expose its binary counts and permit labelled time-limit incumbents.
-    """
-    from datetime import datetime, timezone
-    import hashlib
-    import time
-    import uuid
-    import pandas as pd
-    from hydesign.ems.ems_simple_datacenter import (
-        ems_cplex_constraints_simple_datacenter, solve_cplex_simple_datacenter,
-        ems_cplex_results_simple_datacenter,
-    )
-
-    root = Path(__file__).resolve().parents[2]
-    saved = root / "hpp_sizing_runs/lcoe_reliability_frontier"
-    out = root / "hpp_sizing_runs" / ("phase1_" + datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%S")
-                                       + "_" + uuid.uuid4().hex[:6] + "_max_reliability")
-    out.mkdir()
-    rows = []
-    sources = [
-        ("shared80", "experiment_20261105_131955Z_5fe42393", "080"),
-        ("shared90", "experiment_20261105_131955Z_5fe42393", "090"),
-        ("low70", "experiment_20261105_231423Z_85c2d00e", "070"),
-        ("mid90", "experiment_20261105_231423Z_85c2d00e", "090"),
-        ("full100", "experiment_20261105_231423Z_85c2d00e", "100"),
-    ]
-    for label, experiment, target in sources:
-        if case_names is not None and label not in case_names:
-            continue
-        folder = saved / experiment / ("reliability_" + target)
-        source = json.loads((folder / "result.json").read_text())
-        config = source["configuration"]
-        hfile = next(folder.glob("*/hourly_hpp_sizing_base.csv"))
-        h = pd.read_csv(hfile)
-        design = source["best"]["design"]
-        params = dict(wind_ts=h.wind_mw.to_numpy(), solar_ts=h.pv_mw.to_numpy(),
-                      P_batt_MW=design[9], E_batt_MWh=design[9] * design[10],
-                      battery_depth_of_discharge=config["battery_depth_of_discharge"],
-                      charge_efficiency=config["battery_charge_efficiency"],
-                      battery_initial_soc=config["battery_initial_soc"],
-                      facility_load_mw=config["facility_load_mw"], pue=config["pue"])
-        variants = [("original", None, None, 1e-4), ("availability", .25, .10, 1e-4)]
-        if label == "shared80" and include_sensitivity:
-            variants += [("beta010", .10, .10, 1e-4), ("beta050", .50, .10, 1e-4),
-                         ("kappa008", .25, .08, 1e-4), ("kappa020", .25, .20, 1e-4),
-                         ("gap_zero", .25, .10, 0), ("gap_loose", .25, .10, 1e-3)]
-        for variant, beta, kappa, gap in variants:
-            name = label + "_" + variant
-            started = time.perf_counter()
-            row = dict(case=label, variant=variant, source_target=config["reliability_target"],
-                       beta=beta, kappa=kappa, mip_relative_gap_tolerance=gap,
-                       time_limit_seconds=time_limit, threads=threads, random_seed=0,
-                       Nwt=design[3], pv_mw=design[5], battery_power_mw=design[9],
-                       battery_energy_mwh=design[9]*design[10],
-                       source=str(folder), source_hourly_sha256=hashlib.sha256(hfile.read_bytes()).hexdigest(),
-                       generation_sha256=hashlib.sha256(h[["wind_mw", "pv_mw"]].to_numpy().tobytes()).hexdigest())
-            print("START", name, flush=True)
-            try:
-                if variant == "original":
-                    with Model(name="original_ems_phase1_comparison") as mdl:
-                        v = ems_cplex_constraints_simple_datacenter(
-                            mdl, **params, facility_load_upper_mw=params["facility_load_mw"],
-                            reliability_target=config["reliability_target"])
-                        mdl.parameters.randomseed = 0
-                        sol, status = solve_cplex_simple_datacenter(
-                            mdl, v, time_limit_seconds=time_limit, threads=threads,
-                            allow_time_limit_incumbent=True, battery_power_fluctuation_penalty=.0001)
-                        indicators = np.rint(sol.get_values(v["failed_hour"])).astype(int)
-                        status["failed_hour_binary"] = indicators.tolist()
-                        status["binary_failed_hours"] = int(indicators.sum())
-                        r = ems_cplex_results_simple_datacenter(sol, v, status, params["pue"])
-                else:
-                    r = dispatch(**params, time_limit_seconds=time_limit, threads=threads,
-                                 beta=beta, kappa=kappa, mip_relative_gap=gap)
-                served, curt, net, soc, ch, dis, it, uit, unmet, status = r
-                hourly = h.copy()
-                for column, array in dict(served_facility_mw=served, curtailment_mw=curt,
-                    charge_mw=ch, discharge_mw=dis, served_firm_it_mw=it,
-                    unserved_firm_it_mw=uit, unserved_facility_mw=unmet).items():
-                    hourly[column] = array
-                residual = validate_dispatch(hourly, soc, status, params["P_batt_MW"],
-                    params["E_batt_MWh"], params["battery_depth_of_discharge"],
-                    params["charge_efficiency"], params["battery_initial_soc"], params["pue"])
-                metric = firm_load_metrics(unmet)
-                stage = status["stages"][0]
-                row.update(metric, physical_validation=True,
-                    binary_failed_hours=status["binary_failed_hours"],
-                    binary_lolh_difference=status["binary_failed_hours"]-metric["LOLH"],
-                    delivered_energy_mwh=float(served.sum()), curtailment_mwh=float(curt.sum()),
-                    battery_throughput_mwh=float((ch+dis).sum()),
-                    maximum_simultaneous_power_mw=float(np.minimum(ch,dis).max()),
-                    maximum_balance_residual=max(residual.values()), cplex_seconds=stage["seconds"],
-                    relative_gap=stage.get("relative_gap"), solver_status=stage["status"],
-                    weighted_objective_optimal_within_tolerances=status["optimal"])
-                row.update(status.get("certificate", {}))
-                row["first_availability_certificate"] = status.get("first_availability_certificate")
-                (out / (name + "_status_max_reliability.json")).write_text(json.dumps(status, indent=2))
-                hourly.to_csv(out / (name + "_hourly_max_reliability.csv"), index=False)
-                np.save(out / (name + "_soc_max_reliability.npy"), soc)
-            except Exception as exc:
-                row.update(physical_validation=False, error=repr(exc))
-            row["wall_seconds"] = time.perf_counter() - started
-            rows.append(row)
-            (out / "results_max_reliability.json").write_text(json.dumps(rows, indent=2))
-            pd.DataFrame(rows).to_csv(out / "summary_max_reliability.csv", index=False)
-            print(json.dumps(row), flush=True)
-    print("OUTPUT", out, flush=True)
-    return out
-
 
 if __name__ == "__main__":
-    import sys
-    if "--benchmark" in sys.argv:
-        benchmark_saved_designs()
-    else:
-        unittest.main()
+    unittest.main()

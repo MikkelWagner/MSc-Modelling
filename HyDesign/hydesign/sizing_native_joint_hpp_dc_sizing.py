@@ -16,7 +16,7 @@ import time
 import traceback
 from uuid import uuid4
 
-from hydesign.sizing_native_hpp_sizing_base import (
+from hydesign.simple_datacenter_sizing_utils import (
     ROOT, NATIVE_SETTINGS, read_configuration, physical_inputs, _output_path,
     prepare_configuration as prepare_hpp_configuration,
 )
@@ -139,7 +139,7 @@ def independently_validate(records,inputs,variables,run_dir):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
         economic_bounds, objective_values, DC_COST_PARAMETERS, datacenter_cost_annualized,
         validate_result, IT_NAME, VARIABLE_NAMES, selected_objective, economic_objective, ANNUAL_OBJECTIVE)
-    from hydesign.sizing_native_hpp_sizing_base_max_reliability import annual_cost_from_dispatch
+    from hydesign.costs.cost_simple_hpp_with_hpp_cost import annual_cost_from_dispatch
     start=time.monotonic(); errors=[]
     bounds=economic_bounds(inputs,variables)
     mode=selected_objective(inputs)

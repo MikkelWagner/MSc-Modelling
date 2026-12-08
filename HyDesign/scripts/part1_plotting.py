@@ -17,7 +17,7 @@ import pandas as pd
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from hydesign.thesis_paths import output_directory, resolve_result_path
-from hydesign.sizing_native_hpp_sizing_base import _output_path
+from hydesign.thesis_paths import _output_path
 from hydesign.sizing_native_joint_hpp_dc_sizing import load_joint_hpp_dc_sizing
 from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
 

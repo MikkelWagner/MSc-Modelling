@@ -302,7 +302,7 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     paths are supported, with a portable run-directory/evaluations fallback.
     """
     from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
-    from hydesign.sizing_native_hpp_sizing_base import _output_path
+    from hydesign.thesis_paths import _output_path
 
     result_path = _output_path(result_path)
     saved = json.loads(result_path.read_text(encoding="utf8"))
@@ -373,10 +373,11 @@ def validate_saved_assembly_finance(case, config_path):
     from datetime import datetime, timezone
     from uuid import uuid4
     from unittest.mock import patch
-    from hydesign.sizing_native_hpp_sizing_base import ROOT, physical_inputs, _output_path
+    from hydesign.simple_datacenter_sizing_utils import ROOT, physical_inputs
+    from hydesign.thesis_paths import _output_path
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
         hpp_model_simple_datacenter_joint_hpp_dc_sizing, VARIABLE_NAMES, write_json_atomic)
-    from hydesign.ems import ems_simple_datacenter_comp_max_reliability as ems_interface
+    from hydesign.ems import ems_simple_datacenter_max_reliability as ems_interface
 
     result_path = _output_path(case['saved_result'])
     best = json.loads(result_path.read_text(encoding='utf8'))['best']
@@ -411,7 +412,14 @@ def validate_saved_assembly_finance(case, config_path):
         if model.candidate_status != 'FEASIBLE':
             raise AssertionError(model.candidate_error or model.candidate_status)
         for name in hourly:
-            np.testing.assert_array_equal(model.hourly[name], hourly[name])
+            if name in ('wind_mw', 'pv_mw', 'renewable_available_mw'):
+                # Recomputed native generation can differ at roundoff across
+                # HPC/Linux and Windows. Use the same check as replay() above;
+                # archived dispatch and SOC must still be exactly unchanged.
+                np.testing.assert_allclose(model.hourly[name], hourly[name],
+                                           atol=1e-8, rtol=1e-10)
+            else:
+                np.testing.assert_array_equal(model.hourly[name], hourly[name])
         np.testing.assert_array_equal(model.soc_mwh, soc)
         for name in OUTPUT_NAMES:
             np.testing.assert_allclose(model.prob.get_val(name), case['finance'][name],

@@ -143,7 +143,7 @@ class DatacenterCostTests(unittest.TestCase):
             parameters = yaml.safe_load(stream)
         for name, expected in BASE_PARAMETERS.items():
             self.assertEqual(parameters[name], expected)
-        self.assertEqual(parameters["datacenter_facility_lifetime_years"], 20)
+        self.assertEqual(parameters["datacenter_facility_lifetime_years"], 25)
         self.assertEqual(parameters["datacenter_it_lifetime_years"], 5)
         self.assertEqual(parameters["datacenter_discount_rate"], 0.075)
         base = {name: parameters[name] for name in BASE_PARAMETERS}

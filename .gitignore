@@ -15,6 +15,15 @@ env/
 
 # Generated results
 /results/
+# Downloaded HPC bundles and scheduler output in the outer project folder.
+# Root-only rules preserve source fixtures and input archives in other folders.
+/*.tar
+/*.tar.gz
+/*.tgz
+/*.zip
+/*.out
+/*.err
+/job_[0-9]*/
 # Optimization outputs stay local; preserve selected reference results separately.
 /HyDesign/hpp_sizing_runs/
 /HyDesign/joint_hpp_dc_sizing_runs/

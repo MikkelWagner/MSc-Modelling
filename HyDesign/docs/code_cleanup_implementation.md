@@ -1,6 +1,6 @@
 # Implementation: consolidation of the MSc thesis HyDesign framework
 
-Date: 2026-12-08. Branch: `clean_up`.
+Implementation: 2026-12-08. Final HPC validation documented: 2026-12-09. Branch: `clean_up`.
 
 ## Outcome
 
@@ -20,7 +20,7 @@ The branch was verified as `clean_up`. Before cleanup, tracked files were clean 
 
 The checkpoint was committed and pushed to `origin/clean_up`. A separate `git ls-remote` verified the exact hash on GitHub before deletion. Git used the Windows certificate store for the push, with certificate verification enabled. No force push, history rewrite, new branch or merge was performed.
 
-The user approved the cleanup after the final validation below and authorized its commit and push on `clean_up`. The previous checkpoint remains the recovery point for the complete pre-cleanup framework. Merging is deferred until a short HPC validation of the cleaned framework.
+The cleanup was committed and pushed on `clean_up` as `66fb650432f57ffbf46263672051dceb934d20c9` after local validation. The subsequent DTU HPC comparison below passed, and the user approved the cleaned framework as the inflexible baseline. The previous checkpoint remains the recovery point for the complete pre-cleanup framework. The user will perform the merge; no merge is part of this final documentation update.
 
 ## 2. Final architecture
 
@@ -241,6 +241,30 @@ Nine Part 1 figures (the eight standard plots plus the zoomed design-space plot)
 
 Final validation artifacts remain outside Git under `results/validation/cleanup_final_20261208_144414Z/`, including `regression_tests.log`, `comparison.csv`, `effective_solver_settings.json`, `solver_comparison.json`, `git_validation.json`, `validation_summary.txt` and `figures/part1_single_20261208_144904_887359Z/`. Original HPC file hashes were unchanged. No cleanup regression was identified; fresh cross-platform dispatch is not guaranteed to be bitwise reproducible.
 
+### Final original-versus-cleaned DTU HPC comparison
+
+The user completed and approved the HPC comparison, documented on 2026-12-09. The downloaded results and scheduler output were inspected read-only to confirm the final design, dispatch, finances, evaluation counts and matching-design comparisons. No new EMS solve or sizing optimization was run for this documentation update.
+
+| Item | Original framework | Cleaned framework |
+| --- | --- | --- |
+| HPC job | `30655216` | `30658701` |
+| Run directory under `results/optimization/fixed_dc16_screening/` | `job_30655216/20261208_130548Z_3c1a0473_joint_hpp_dc_sizing/` | `job_30658701/20261208_151315Z_e27765f4_joint_hpp_dc_sizing/` |
+| Completed evaluations | 460 | 432 |
+| Best-design evaluation index | 330 | 330 |
+| Final NPV/PV(CAPEX) | 0.17895118869884388 | 0.17895118869884388 |
+| Achieved firm reliability | 99.9200913242% | 99.9200913242% |
+| LOLH | 7 h/year | 7 h/year |
+
+Both runs used identical effective model/search settings: fixed 16 MW facility demand, 99.9% reliability target, `NPV_over_PV_CAPEX_system` objective, 1200-second outer budget, 30-second EMS limit, 16 parallel processes, 160 initial DOE samples and outer seed 1. The EMS used one thread and seed 0. The saved configuration dictionaries differ only in the output directory; production assumptions were not altered.
+
+The final capacities are identical: 14 x 5 MW wind turbines (70 MW), 98.8383544922 MW PV AC, 26.1266 MW battery power and 795.928057848 MWh nominal battery energy (30.46428 h). Best-design metrics, economics and lifetime-finance structures agree exactly. Every archived hourly dispatch/generation array and the battery SOC array agree exactly, and `cashflows.csv` and `cost_breakdown.csv` are byte-identical. The original-HPC financial values in the preceding table therefore also describe the cleaned-HPC result.
+
+All 160 initial DOE designs and their feasibility classifications agree. The 204 matching unique feasible designs have exactly identical economic objectives (maximum absolute difference zero). Parallel execution and independent feasible recovery completed successfully; the cleaned scheduler log reports successful completion and `VALIDATED_FEASIBLE_INCUMBENT`. It also records matching effective settings and identical native Parallel EGO source after line-ending normalization.
+
+**Interpretation and limitations:** small differences remain in time-limited, below-target EMS evaluations. Such evaluations can return different valid incumbents, changing outer penalty scores and potentially subsequent surrogate-assisted search trajectories. A fixed wall-clock search budget also makes the number of completed evaluations sensitive to runtime and scheduling; 460 versus 432 evaluations does not establish a model regression or, by itself, a performance regression. The same final best feasible candidate in this experiment does not prove global sizing optimality, bitwise reproducibility of every candidate, or equivalence for all possible designs/weather/configurations. The earlier Windows-versus-HPC fresh-dispatch differences remain a separate cross-platform comparison and do not contradict the exact HPC-to-HPC final-result agreement here.
+
+The consolidated maximum-reliability framework is approved as the validated inflexible baseline for the remaining thesis investigations. Workload flexibility is the next major development, with preservation of inflexible behavior and regression coverage required. No flexibility, model, solver-setting, economic-assumption or production-notebook changes were made to finalize this validation.
+
 ## 7. Results, compatibility and limitations
 
 - The main joint module paths and Python child-module entry points are unchanged.
@@ -249,7 +273,7 @@ Final validation artifacts remain outside Git under `results/validation/cleanup_
 - Existing historical joint annualized-only and lifetime-finance runs still load; missing historical metrics are not fabricated. Current saved-data plots remain available without EMS/EGO.
 - Retired-method source APIs and notebooks are intentionally no longer executable from the active branch. Their saved data are not deleted; reproducing their original search/EMS methodology requires the published checkpoint.
 - No historical optimization data or essential input/weather files were moved or deleted.
-- No DTU production job or Linux runtime test was launched. Module paths, portable process code and saved HPC data were checked; external scheduler submission scripts remain outside this checkout.
+- DTU HPC/Linux parallel sizing and independent recovery were validated by the user-run original/cleaned comparison above. No additional cluster job was launched for the final documentation update; external scheduler submission scripts remain outside this checkout.
 - Full-year parity is one controlled reference, supported by synthetic/unit checks and archived replay, not an exhaustive equivalence proof over every possible design.
 - Configuration-only keys for historical experiments remain in the shared YAML to avoid changing effective settings during structural cleanup. They do not select a retired search algorithm in the current runner.
 - No workload flexibility, grid import, market dispatch or export-postprocessing implementation was added.
@@ -360,4 +384,8 @@ AGENTS now records the consolidated ownership, four configuration modes and expl
 
 The native-baseline audit found no modified or removed original HyDesign files. All 29 remaining custom Python files and all code cells in the four custom notebooks compile. The retained-code scan found no import or subprocess dependency on a deleted custom module; the former wrapper module's name remains only as the intentionally preserved class symbol in the primary EMS.
 
-The user approved the consolidated framework and final validation, and authorized committing and pushing the cleanup on `clean_up` with message `Consolidate and validate the maximum-reliability HPP-DC framework`. Only intended source, notebook, configuration, test and documentation changes belong in that commit; generated results, validation artifacts and downloaded HPC archives (including `fixed_dc16_results.tar.gz`) are excluded. The branch must remain unmerged until the planned short HPC validation. Restore any retired method from the pre-cleanup Git checkpoint rather than creating duplicate legacy source folders.
+The implementation was committed and pushed as `66fb650432f57ffbf46263672051dceb934d20c9`, message `Consolidate and validate the maximum-reliability HPP-DC framework`. Local and HPC validation are complete, and the user approved the baseline as ready for their merge. The final follow-up changes are restricted to this report, `AGENTS.md` and `.gitignore`; no model or production settings changed.
+
+Before finalization, local and GitHub `clean_up` both pointed to `66fb650`; the accidentally created results commit was absent from branch history after the user's reset. The pre-cleanup checkpoint `88ee0e5a8644f371a2c516321a70a1286d581e3e` remains its direct parent and recoverable through GitHub. Root-level downloaded archives and scheduler `.out`/`.err` files are now ignored, alongside the existing results-directory rules. All local results and archives remain untouched and are excluded from the final documentation commit. Five older archives already tracked in earlier history are outside this documentation-only scope; ignore rules do not retroactively untrack them.
+
+No merge or history rewrite is performed. Restore any retired method from the pre-cleanup Git checkpoint rather than creating duplicate legacy source folders.

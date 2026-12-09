@@ -57,7 +57,7 @@ class ThesisPathsTests(unittest.TestCase):
         self.assertEqual(paths.resolve_result_path(old.replace('evaluations.csv','evaluations/a.npz'),run),archive)
 
     def test_native_configuration_only_output_path_changes(self):
-        from hydesign import sizing_native_hpp_sizing_base as runner
+        from hydesign import simple_datacenter_sizing_utils as runner
         config=runner.read_configuration(paths.CODE_ROOT/'hydesign/examples/thesis_simple_datacenter/simple_datacenter.yml')
         before=deepcopy(config)
         result=runner.prepare_configuration(paths.CODE_ROOT/'hydesign/examples/thesis_simple_datacenter/simple_datacenter.yml',config)

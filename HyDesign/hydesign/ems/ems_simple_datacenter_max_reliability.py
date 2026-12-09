@@ -1,7 +1,7 @@
-"""Alternative fixed-load, hourly maximum-availability EMS (one CPLEX solve).
+"""Primary hourly maximum-availability EMS and OpenMDAO interface.
 
-Reuses the original physical constraints with its reliability cap disabled.
-There is deliberately no reliability-target argument, assembly or EGO hook.
+Owns the shared physical constraints with their reliability cap disabled.
+The public dispatch solver deliberately has no outer reliability-target argument.
 All powers are facility-bus MW except the battery rating (storage-side MW).
 Time steps are one hour, exactly as in the original EMS.
 """
@@ -10,10 +10,7 @@ import numpy as np
 from docplex.mp.model import Model
 from docplex.mp.progress import ProgressListener
 
-from hydesign.ems.ems_simple_datacenter import (
-    ems_cplex_constraints_simple_datacenter,
-    ems_cplex_results_simple_datacenter,
-)
+from hydesign.openmdao_wrapper import ComponentWrapper
 from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
 
 
@@ -248,3 +245,167 @@ def ems_cplex_simple_datacenter_max_reliability(
     if status["secondary_objective"] > calibration["secondary_bound"] + 1e-7:
         raise ValueError("Secondary objective exceeds its calibrated bound")
     return result
+
+
+def ems_cplex_constraints_simple_datacenter(
+    mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
+    battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
+    facility_load_mw, facility_load_upper_mw, pue, reliability_target,
+):
+    """Shared hourly constraints for fixed-load dispatch and external sizing.
+
+    facility_load_mw may be a fixed number or a CPLEX variable supplied by the
+    sizing module. This function never creates or chooses plant/load capacities.
+    A failed-hour binary permits a shortfall; at most floor((1-R)*T) are allowed.
+    Success requires full supply exactly; the 1e-3 MW reporting tolerance absorbs
+    solver roundoff, rather than being an intentional service allowance.
+    """
+    wind = np.asarray(wind_ts, dtype=float)
+    pv = np.asarray(solar_ts, dtype=float)
+    if (wind.ndim != 1 or wind.size == 0 or pv.shape != wind.shape
+            or not np.all(np.isfinite(wind)) or not np.all(np.isfinite(pv))
+            or np.any(wind < 0) or np.any(pv < 0)):
+        raise ValueError("Generation must be matching finite nonnegative 1-D arrays")
+    parameters = [P_batt_MW, E_batt_MWh, battery_depth_of_discharge,
+                  charge_efficiency, battery_initial_soc, facility_load_upper_mw,
+                  pue, reliability_target]
+    if not np.all(np.isfinite(parameters)):
+        raise ValueError("EMS parameters must be finite")
+    if P_batt_MW < 0 or E_batt_MWh < 0 or facility_load_upper_mw < 0 or pue < 1:
+        raise ValueError("Invalid battery rating, load bound or PUE")
+    if not 0 < charge_efficiency <= 1 or not 0 <= battery_depth_of_discharge <= 1:
+        raise ValueError("Invalid battery efficiency or depth of discharge")
+    if not 1 - battery_depth_of_discharge <= battery_initial_soc <= 1:
+        raise ValueError("Initial SOC must lie within the usable SOC range")
+    if not 0 <= reliability_target <= 1:
+        raise ValueError("Reliability target must be a fraction in [0, 1]")
+
+    N_t = len(wind)
+    renewable = wind + pv
+    max_failed_hours = int(np.floor((1 - reliability_target) * N_t + 1e-9))
+
+    # Variables definition, using the original EMS naming convention.
+    P_served_IT_t = mdl.continuous_var_list(
+        N_t, lb=0, ub=facility_load_upper_mw / pue, name="served_it"
+    )
+    P_unserved_IT_t = mdl.continuous_var_list(
+        N_t, lb=0, ub=facility_load_upper_mw / pue, name="unserved_it"
+    )
+    P_charge = mdl.continuous_var_list(
+        N_t, lb=0, ub=P_batt_MW / charge_efficiency, name="charge"
+    )
+    P_discharge = mdl.continuous_var_list(
+        N_t, lb=0, ub=P_batt_MW * charge_efficiency, name="discharge"
+    )
+    P_curtailment_t = mdl.continuous_var_list(
+        N_t, lb=0, ub=renewable.tolist(), name="curtailment"
+    )
+    E_SOC_t = mdl.continuous_var_list(
+        N_t + 1, lb=(1 - battery_depth_of_discharge) * E_batt_MWh,
+        ub=E_batt_MWh, name="soc"
+    )
+    # R=0 is an unconstrained diagnostic case; binaries are unnecessary there.
+    failed_hour = mdl.binary_var_list(N_t, name="failed_hour") if reliability_target > 0 else []
+
+    # Initial and terminal SOC.
+    initial = battery_initial_soc * E_batt_MWh
+    mdl.add_constraints([E_SOC_t[0] == initial, E_SOC_t[-1] == initial])
+
+    # Hourly power, demand and SOC constraints; dt = 1 hour.
+    for t in range(N_t):
+        mdl.add_constraint(
+            P_served_IT_t[t] + P_unserved_IT_t[t] == facility_load_mw / pue
+        )
+        mdl.add_constraint(
+            renewable[t] + P_discharge[t]
+            == pue * P_served_IT_t[t] + P_charge[t] + P_curtailment_t[t]
+        )
+        mdl.add_constraint(
+            E_SOC_t[t + 1] == E_SOC_t[t]
+            + charge_efficiency * P_charge[t] - P_discharge[t] / charge_efficiency
+        )
+        if failed_hour:
+            mdl.add_constraint(
+                pue * P_unserved_IT_t[t] <= facility_load_upper_mw * failed_hour[t]
+            )
+            # If generation covers the largest load AND maximum charging, a
+            # shortfall cannot help the battery or reliability and loses revenue.
+            if renewable[t] >= facility_load_upper_mw + P_batt_MW / charge_efficiency:
+                failed_hour[t].ub = 0
+    if failed_hour:
+        mdl.add_constraint(mdl.sum(failed_hour) <= max_failed_hours)
+
+    return {
+        "P_served_IT_t": P_served_IT_t,
+        "P_unserved_IT_t": P_unserved_IT_t,
+        "P_charge": P_charge,
+        "P_discharge": P_discharge,
+        "P_curtailment_t": P_curtailment_t,
+        "E_SOC_t": E_SOC_t,
+        "failed_hour": failed_hour,
+        "max_failed_hours": max_failed_hours,
+        "delivered_energy_mwh": pue * mdl.sum(P_served_IT_t),
+        "battery_throughput_mwh": mdl.sum(P_charge + P_discharge),
+    }
+
+
+def ems_cplex_results_simple_datacenter(sol, variables, solver_status, pue):
+    """Extract arrays in the same order as the EMS compute/ComponentWrapper."""
+    P_served_IT_ts = np.asarray(sol.get_values(variables["P_served_IT_t"]))
+    P_unserved_IT_ts = np.asarray(sol.get_values(variables["P_unserved_IT_t"]))
+    P_charge_ts = np.asarray(sol.get_values(variables["P_charge"]))
+    P_discharge_ts = np.asarray(sol.get_values(variables["P_discharge"]))
+    return (
+        pue * P_served_IT_ts,
+        np.asarray(sol.get_values(variables["P_curtailment_t"])),
+        P_discharge_ts - P_charge_ts,
+        np.asarray(sol.get_values(variables["E_SOC_t"])),
+        P_charge_ts,
+        P_discharge_ts,
+        P_served_IT_ts,
+        P_unserved_IT_ts,
+        pue * P_unserved_IT_ts,
+        solver_status,
+    )
+
+
+class ems_simple_datacenter_max_reliability:
+    def __init__(self, N_time, ems_type='cplex', time_limit_seconds=30, threads=1,
+                 beta=.25, kappa=.10, epsilon_mw=.001, mip_relative_gap=1e-4,
+                 random_seed=0):
+        if ems_type != 'cplex':
+            raise ValueError('Only CPLEX is supported')
+        self.N_time = int(N_time)
+        self.options = dict(time_limit_seconds=time_limit_seconds, threads=threads,
+                            beta=beta, kappa=kappa, epsilon_mw=epsilon_mw,
+                            mip_relative_gap=mip_relative_gap, random_seed=random_seed)
+        self.solver_status = None
+
+    def compute(self, wind_t, solar_t, b_P, b_E, battery_depth_of_discharge,
+                battery_charge_efficiency, battery_initial_soc, facility_load_mw, pue):
+        self.solver_status = None
+        if np.shape(wind_t) != (self.N_time,) or np.shape(solar_t) != (self.N_time,):
+            raise ValueError('Generation arrays must have N_time entries')
+        values = [np.asarray(v).item() for v in (b_P, b_E, battery_depth_of_discharge,
+            battery_charge_efficiency, battery_initial_soc, facility_load_mw, pue)]
+        result = ems_cplex_simple_datacenter_max_reliability(wind_t, solar_t, *values, **self.options)
+        self.solver_status = result[-1]
+        return result[:-1]
+
+
+class ems_simple_datacenter_comp_max_reliability(ComponentWrapper):
+    def __init__(self, **insta_inp):
+        model = ems_simple_datacenter_max_reliability(**insta_inp)
+        self.ems_model = model
+        super().__init__(
+            inputs=[('wind_t', {'units':'MW', 'shape':[model.N_time]}),
+                    ('solar_t', {'units':'MW', 'shape':[model.N_time]}),
+                    ('b_P', {'units':'MW'}), ('b_E', {'units':'MW*h'}),
+                    ('battery_depth_of_discharge', {}), ('battery_charge_efficiency', {}),
+                    ('battery_initial_soc', {}), ('facility_load_mw', {'units':'MW'}), ('pue', {})],
+            outputs=[(name, {'units': 'MW*h' if name == 'b_E_SOC_t' else 'MW',
+                             'shape': [model.N_time + (name == 'b_E_SOC_t')]})
+                     for name in ('hpp_t', 'hpp_curt_t', 'b_t', 'b_E_SOC_t', 'charge_mw',
+                                  'discharge_mw', 'served_firm_it_mw', 'unserved_firm_it_mw',
+                                  'unserved_facility_mw')],
+            function=model.compute, partial_options=[{'dependent':False, 'val':0}])

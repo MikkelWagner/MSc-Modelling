@@ -96,3 +96,73 @@ def validate_dispatch(
     return maxima
 
 
+
+
+def validate_result(model, design):
+    """Check saved/evaluated physics and economics; below-target is not an error."""
+    cfg = model.sim_pars
+    power, duration = design[-2:]
+    residuals = validate_dispatch(model.hourly, model.soc_mwh, model.solver_status,
+        power, power*duration, cfg["battery_depth_of_discharge"],
+        cfg["battery_charge_efficiency"], cfg["battery_initial_soc"], cfg["pue"])
+    supplied = np.asarray(model.hourly["served_facility_mw"])
+    if supplied.shape != (8760,):
+        raise ValueError("Expected 8760 hourly results")
+    np.testing.assert_allclose(model.hourly["facility_load_mw"], cfg["facility_load_mw"], atol=1e-8, rtol=0)
+    metrics = firm_load_metrics(np.maximum(cfg["facility_load_mw"]-supplied,0), epsilon_mw=cfg["epsilon_mw"])
+    allowed = int(np.floor((1-cfg["reliability_target"])*8760+1e-9))
+    feasible = metrics["LOLH"] <= allowed and metrics["firm_reliability"] >= cfg["reliability_target"]-1e-12
+    for key in ("CAPEX_hpp", "annualized_cost_hpp"):
+        if not np.isfinite(model.economics[key]) or model.economics[key] < 0:
+            raise ValueError(f"Invalid {key}")
+    np.testing.assert_allclose(model.economics["served_facility_energy_mwh"], supplied.sum(), rtol=1e-10, atol=1e-6)
+    np.testing.assert_allclose(supplied.sum()+metrics["EENS"], cfg["facility_load_mw"]*8760, rtol=1e-10, atol=1e-5)
+    np.testing.assert_allclose(model.hourly["unserved_facility_mw"],
+                               cfg["facility_load_mw"]-supplied, atol=1e-5, rtol=0)
+    return dict(metrics=metrics, max_failed_hours=allowed, outer_feasible=bool(feasible),
+                physical_residuals=residuals, certificate=model.solver_status.get("certificate"))
+
+
+def reliability_assessment(checks, solver_status, epsilon_mw, observations=()):
+    """Keep solver evidence separate from the tolerance-based acceptance rule."""
+    status = solver_status or {}
+    certificate = status.get("certificate") or {}
+    excluded = False
+    if checks is None:
+        unresolved = any(not o.get("has_solution") and
+                         (o.get("status_code") in (104, 106, 108) or
+                          "time limit" in str(o.get("status", "")).lower())
+                         for o in observations)
+        assessment = "UNRESOLVED_NO_VALID_DISPATCH" if unresolved else "INVALID_EVALUATION"
+    elif checks["outer_feasible"]:
+        assessment = "VALIDATED_FEASIBLE"
+    else:
+        lower = certificate.get("failed_hours_lower_bound")
+        excluded = lower is not None and lower > checks["max_failed_hours"]
+        if excluded:
+            assessment = "BELOW_TARGET_EXACT_SERVICE_CERTIFIED"
+        elif status.get("termination") == "TIME_LIMIT_INCUMBENT":
+            assessment = "BELOW_TARGET_TIME_LIMIT_UNRESOLVED"
+        else:
+            assessment = "BELOW_TARGET_UNCERTIFIED"
+    return dict(reliability_assessment=assessment,
+                exact_service_target_excluded=bool(excluded) if checks is not None else None,
+                reported_target_excluded=bool(excluded and epsilon_mw == 0) if checks is not None else None,
+                reported_target_feasibility_unresolved=bool(
+                    not checks["outer_feasible"] and not (excluded and epsilon_mw == 0))
+                    if checks is not None else None)
+
+
+def rejected_status(observations):
+    """Classify structured solver codes without interpreting exception messages."""
+    if not observations:
+        return "MODEL_ERROR"
+    last = observations[-1]
+    code = last["status_code"]
+    if code in (3, 103) and not last["has_solution"]:
+        return "PROVEN_INFEASIBLE"
+    if code in (11, 107, 108):
+        return "TIME_LIMIT_WITH_INCUMBENT" if last["has_solution"] else "TIME_LIMIT_UNRESOLVED"
+    if code in (1, 101, 102) and last["has_solution"]:
+        return "VALIDATION_FAILURE"
+    return "SOLVER_UNRESOLVED_OR_ERROR"

@@ -49,8 +49,8 @@ class JointTests(unittest.TestCase):
         self.bounds=adapter.economic_bounds(self.cfg,self.cfg['variables'])
 
     def candidate(self,load=16,failed=0,turbines=20,solar=180,lifetime_finance=False):
-        from hydesign.tests.test_native_hpp_sizing_base import physical_result
-        from hydesign.sizing_native_hpp_sizing_base_max_reliability import annual_cost_from_dispatch
+        from hydesign.tests.simple_datacenter_fixtures import physical_result
+        from hydesign.costs.cost_simple_hpp_with_hpp_cost import annual_cost_from_dispatch
         physical=physical_result(0)
         physical.sim_pars=dict(self.cfg,facility_load_mw=load)
         h=physical.hourly
@@ -341,7 +341,7 @@ class JointTests(unittest.TestCase):
         larger=adapter.economic_bounds(cfg,cfg['variables'])
         self.assertGreater(larger['revenue_upper_bound_eur_per_year'],self.bounds['revenue_upper_bound_eur_per_year'])
         self.assertGreater(larger['cost_upper_bound_eur_per_year'],self.bounds['cost_upper_bound_eur_per_year'])
-        notebook=runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_sizing.ipynb'
+        notebook=runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_financial_sizing.ipynb'
         nb=json.loads(notebook.read_text(encoding='utf8'))
         code='\n'.join(''.join(c['source']) for c in nb['cells'] if c['cell_type']=='code')
         compile(code,str(notebook),'exec')
@@ -382,18 +382,19 @@ class JointTests(unittest.TestCase):
         import pandas as pd
         import contextlib
         import io
-        notebook=json.loads((runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_sizing.ipynb').read_text(encoding='utf8'))
+        from hydesign.finance.finance_simple_datacenter import SCALAR_OUTPUTS
+        notebook=json.loads((runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_financial_sizing.ipynb').read_text(encoding='utf8'))
         source=next(''.join(c['source']) for c in notebook['cells']
-                    if c['cell_type']=='code' and 'summary_table =' in ''.join(c['source']))
+                    if c['cell_type']=='code' and "best = result.get('best')" in ''.join(c['source']))
         original=history.copy(deep=True)
         displays=[]
-        namespace=dict(pd=pd,result=loaded,history=history,run_directory=str(self.directory),display=displays.append)
+        namespace=dict(pd=pd,result=loaded,history=history,run_directory=self.directory,
+                       display=displays.append,SCALAR_OUTPUTS=SCALAR_OUTPUTS)
         with contextlib.redirect_stdout(io.StringIO()): exec(source,namespace)
         pd.testing.assert_frame_equal(history,original)
-        self.assertEqual(displays[0].loc['Net annual system value [MEUR/year]','Validated best design'],
-                         f"{best['economics']['net_annual_value_system']/1e6:,.2f}")
-        self.assertEqual(namespace['history_view']['Net annual system value [MEUR/year]'].iloc[0],
-                         history['net_annual_value_system'].iloc[0]/1e6)
+        self.assertEqual(displays[1]['net_annual_value_system'],
+                         best['economics']['net_annual_value_system'])
+        pd.testing.assert_frame_equal(displays[-1],history.tail())
 
     def use_scaling(self,mode,gamma=.25):
         self.cfg.update(joint_penalty_scaling=mode,joint_penalty_gamma=gamma)

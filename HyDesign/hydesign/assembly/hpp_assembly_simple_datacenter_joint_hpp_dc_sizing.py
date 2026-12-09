@@ -16,16 +16,32 @@ from docplex.mp.model import Model
 from hydesign.assembly.hpp_assembly_simple_datacenter_with_hpp_cost_max_reliability import (
     hpp_model_simple_datacenter_with_hpp_cost_max_reliability as PhysicalModel,
 )
-from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_sizing_base import (
-    IT_NAME, DC_COST_PARAMETERS, validate_it_variable,
+from hydesign.simple_datacenter_sizing_utils import (
+    VARIABLE_NAMES as HPP_VARIABLE_NAMES, write_json_atomic,
 )
-from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_base import (
-    VARIABLE_NAMES as HPP_VARIABLE_NAMES, annual_cost_bound, write_json_atomic, rejected_status,
-)
-from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_base_max_reliability import validate_result
-from hydesign.assembly.hpp_assembly_simple_datacenter_hpp_sizing_graded_max_reliability import reliability_assessment
+from hydesign.costs.cost_simple_hpp_with_hpp_cost import annual_cost_bound
+from hydesign.metrics_simple_datacenter import validate_result, reliability_assessment, rejected_status
 from hydesign.costs.cost_simple_datacenter import datacenter_cost_annualized
 from hydesign.ems import ems_simple_datacenter_max_reliability as dc_ems
+
+IT_NAME = "it_capacity_mw [MW_IT]"
+DC_COST_PARAMETERS = (
+    "datacenter_facility_capex_per_mw_it", "datacenter_it_capex_per_mw_it",
+    "datacenter_fixed_opex_per_mw_it_year", "datacenter_discount_rate",
+    "datacenter_facility_lifetime_years", "datacenter_it_lifetime_years",
+)
+
+def validate_it_variable(variable):
+    """Positive installed IT capacity, with native continuous design handling."""
+    if variable["var_type"] == "design":
+        lo, hi = variable["limits"]
+        if variable["types"] != "float" or not np.isfinite([lo, hi]).all() or not 0 < lo < hi:
+            raise ValueError("IT capacity needs positive increasing bounds and types='float'")
+    elif variable["var_type"] == "fixed":
+        if not np.isfinite(variable["value"]) or variable["value"] <= 0:
+            raise ValueError("Fixed IT capacity must be positive and finite")
+    else:
+        raise ValueError("IT capacity var_type must be fixed or design")
 
 VARIABLE_NAMES = (*HPP_VARIABLE_NAMES, IT_NAME)
 SCORE_NAME = 'penalized_annual_value [EUR/year]'

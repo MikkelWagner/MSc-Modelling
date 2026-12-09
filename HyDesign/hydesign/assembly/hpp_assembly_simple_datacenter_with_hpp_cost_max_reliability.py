@@ -8,7 +8,7 @@ from hydesign.costs.costs import wpp_cost_comp, pvp_cost_comp, battery_cost_comp
 from hydesign.costs.cost_simple_hpp_with_hpp_cost import (
     HPP_COST_NAMES, hpp_cost_annualized_comp, BATTERY_REPLACEMENT_COST_NAMES,
 )
-from hydesign.ems.ems_simple_datacenter_comp_max_reliability import ems_simple_datacenter_comp_max_reliability as ems
+from hydesign.ems.ems_simple_datacenter_max_reliability import ems_simple_datacenter_comp_max_reliability as ems
 from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
 from hydesign.finance.finance_simple_datacenter import (
     FINANCE_PARAMETERS, SCALAR_OUTPUTS, VECTOR_OUTPUTS, finance_simple_datacenter_comp,

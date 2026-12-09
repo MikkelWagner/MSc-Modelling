@@ -11,7 +11,7 @@ from hydesign.finance.finance_simple_datacenter import (
     FINANCE_PARAMETERS, INPUT_NAMES, OUTPUT_NAMES, finance_simple_datacenter,
     finance_simple_datacenter_comp, compare_native_hpp_finance,
 )
-from hydesign.sizing_native_hpp_sizing_base import read_configuration
+from hydesign.simple_datacenter_sizing_utils import read_configuration
 
 
 CONFIG = Path(__file__).resolve().parents[1] / "examples/thesis_simple_datacenter/simple_datacenter.yml"

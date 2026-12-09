@@ -1,4 +1,6 @@
-"""Wall-clock containment for the graded workflow only (no optimization code).
+"""Wall-clock containment for joint sizing, recovery and reporting.
+
+The established module name is retained for subprocess/HPC compatibility.
 
 Windows process.wait(timeout) excludes standby time. Poll an absolute deadline
 instead; keep scientific work and filesystem telemetry off the monitoring loop.

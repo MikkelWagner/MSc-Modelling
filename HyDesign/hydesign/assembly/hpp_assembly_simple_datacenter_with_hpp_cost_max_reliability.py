@@ -22,11 +22,7 @@ from hydesign.wind.wind import wpp_comp as wpp
 
 
 class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
-    """Fixed-load availability dispatch with unchanged native generation/costs.
-
-    Structural copy of the with_hpp_cost assembly. The EMS is target-independent;
-    the outer adapter applies the requested reliability threshold.
-    """
+    """Fixed-load dispatch with native generation/costs and selectable EMS policy."""
 
     def __init__(self, sim_pars_fn, include_lifetime_finance=False, **kwargs):
         hpp_base.__init__(self, sim_pars_fn=sim_pars_fn, **kwargs)
@@ -62,6 +58,9 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
                 ems(
                     N_time=N_time,
                     ems_type=sim_pars["ems_type"],
+                    dispatch_policy=sim_pars.get("dispatch_policy", "maximum_availability"),
+                    reliability_target=sim_pars.get("reliability_target"),
+                    battery_throughput_penalty_budget_mwh=sim_pars.get("battery_throughput_penalty_budget_mwh", .1),
                     time_limit_seconds=sim_pars["ems_time_limit_seconds"],
                     threads=sim_pars["ems_threads"],
                     beta=sim_pars.get("ems_beta_max_reliability", .25),
@@ -246,8 +245,7 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
         outputs : Technical metrics followed by DC size, energy, revenue and costs.
             Hourly arrays are also in self.hourly and self.prob; SOC is
             self.soc_mwh, with N_time + 1 states. Solver details are in
-            self.solver_status. The EMS maximizes availability without a target.
-            The outer sizing adapter checks the requested reliability afterwards.
+            self.solver_status. Both policies undergo independent reliability validation.
         """
         self.inputs = [
             clearance,

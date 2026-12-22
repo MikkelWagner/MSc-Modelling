@@ -1,7 +1,7 @@
-"""Primary hourly maximum-availability EMS and OpenMDAO interface.
+"""Hourly inflexible-load dispatch policies and their shared OpenMDAO interface.
 
-Owns the shared physical constraints with their reliability cap disabled.
-The public dispatch solver deliberately has no outer reliability-target argument.
+Both policies use the physical constraints with their hard reliability cap disabled.
+The historical maximum-availability entry point remains target-independent.
 All powers are facility-bus MW except the battery rating (storage-side MW).
 Time steps are one hour, exactly as in the original EMS.
 """
@@ -12,6 +12,19 @@ from docplex.mp.progress import ProgressListener
 
 from hydesign.openmdao_wrapper import ComponentWrapper
 from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
+
+
+def validate_policy(dispatch_policy, reliability_target, battery_throughput_penalty_budget_mwh):
+    if dispatch_policy not in ("maximum_availability", "max_to_reliability_target"):
+        raise ValueError(f"Unknown dispatch_policy: {dispatch_policy}")
+    if dispatch_policy == "max_to_reliability_target" and (
+        reliability_target is None or not 0 <= reliability_target <= 1
+    ):
+        raise ValueError("Target-aware dispatch requires a reliability target in [0, 1]")
+    if (isinstance(battery_throughput_penalty_budget_mwh, (bool, np.bool_))
+            or not np.isfinite(battery_throughput_penalty_budget_mwh)
+            or battery_throughput_penalty_budget_mwh < 0):
+        raise ValueError("Battery throughput penalty budget must be finite and nonnegative")
 
 
 def calibrate_penalties(renewable, P_batt_MW, charge_efficiency,
@@ -131,10 +144,6 @@ def solve_cplex_simple_datacenter_max_reliability(
     in the UNscaled objective. A valid time-limit incumbent is returned with
     explicit status. The public entry point physically validates it first.
     """
-    if (not np.isfinite(time_limit_seconds) or time_limit_seconds <= 0
-            or not np.all(np.isfinite([mip_relative_gap, mip_absolute_gap]))
-            or min(mip_relative_gap, mip_absolute_gap) < 0):
-        raise ValueError("Invalid time limit or MIP tolerances")
     scale = calibration["objective_scale"]
     failed = mdl.sum(variables["failed_hour"])
     curtailment = mdl.sum(variables["P_curtailment_t"])
@@ -142,6 +151,28 @@ def solve_cplex_simple_datacenter_max_reliability(
     mdl.minimize(scale * failed
                  + scale * calibration["lambda_c"] * curtailment
                  + scale * calibration["lambda_b"] * throughput)
+    progress = _AvailabilityProgress(scale, calibration["secondary_bound"],
+                                     len(variables["failed_hour"]))
+    sol, status = _solve_once(mdl, variables, progress, "maximum_availability",
+        "weighted failed hours (unscaled)", scale, time_limit_seconds, threads, log_output,
+        mip_relative_gap, mip_absolute_gap, random_seed)
+    stage = status["stages"][0]
+    certificate = failed_hour_certificate(stage["best_bound"], status["binary_failed_hours"],
+        calibration["secondary_bound"], len(variables["failed_hour"]))
+    first = progress.first_certificate
+    if first is None and certificate["maximum_availability_certified"]:
+        first = dict(seconds=stage["seconds"], relative_gap=stage["relative_gap"],
+                     binary_failed_hours=status["binary_failed_hours"])
+    status.update(calibration=calibration, certificate=certificate, first_availability_certificate=first)
+    return sol, status
+
+
+def _solve_once(mdl, variables, progress, policy, units, scale, time_limit_seconds,
+                threads, log_output, mip_relative_gap, mip_absolute_gap, random_seed):
+    if (not np.isfinite(time_limit_seconds) or time_limit_seconds <= 0
+            or not np.all(np.isfinite([mip_relative_gap, mip_absolute_gap]))
+            or min(mip_relative_gap, mip_absolute_gap) < 0):
+        raise ValueError("Invalid time limit or MIP tolerances")
     mdl.parameters.threads = threads
     mdl.parameters.timelimit = time_limit_seconds
     mdl.parameters.randomseed = random_seed
@@ -151,15 +182,13 @@ def solve_cplex_simple_datacenter_max_reliability(
     mdl.parameters.mip.tolerances.integrality = 1e-9
     mdl.parameters.mip.tolerances.mipgap = mip_relative_gap
     mdl.parameters.mip.tolerances.absmipgap = mip_absolute_gap * scale
-    progress = _AvailabilityProgress(scale, calibration["secondary_bound"],
-                                     len(variables["failed_hour"]))
     mdl.add_progress_listener(progress)
     sol = mdl.solve(log_output=log_output)
     details = mdl.solve_details
     code = getattr(details, "status_code", None)
     optimal = code in (101, 102)
     if sol is None or not (optimal or code == 107):
-        raise RuntimeError(f"CPLEX maximum availability has no accepted incumbent: "
+        raise RuntimeError(f"CPLEX {policy} has no accepted incumbent: "
                            f"{getattr(details, 'status', 'no solve details')} (code {code}); "
                            "not proof of target infeasibility")
     indicators = np.asarray(sol.get_values(variables["failed_hour"]))
@@ -167,27 +196,80 @@ def solve_cplex_simple_datacenter_max_reliability(
         raise ValueError("Nonintegral failed-hour indicators")
     binary_count = int(np.rint(indicators).sum())
     bound = float(details.best_bound) / scale
-    certificate = failed_hour_certificate(bound, binary_count,
-        calibration["secondary_bound"], len(indicators))
-    stage = dict(stage="maximum_availability", status=details.status,
+    stage = dict(stage=policy, status=details.status,
                  status_code=code, seconds=float(details.time),
                  objective=float(sol.objective_value) / scale,
-                 objective_units="weighted failed hours (unscaled)",
+                 objective_units=units,
                  objective_scaled=float(sol.objective_value), best_bound=bound,
                  relative_gap=float(details.mip_relative_gap))
-    first = progress.first_certificate
-    if first is None and certificate["maximum_availability_certified"]:
-        first = dict(seconds=stage["seconds"], relative_gap=stage["relative_gap"],
-                     binary_failed_hours=binary_count)
-    status = dict(backend="cplex", optimal=optimal, feasible=True, stages=[stage],
+    status = dict(backend="cplex", dispatch_policy=policy, optimal=optimal, feasible=True, stages=[stage],
                   termination="OPTIMAL_WITHIN_TOLERANCES" if optimal else "TIME_LIMIT_INCUMBENT",
-                  calibration=calibration, failed_hour_binary=np.rint(indicators).astype(int).tolist(),
-                  binary_failed_hours=binary_count, certificate=certificate,
-                  first_availability_certificate=first,
+                  failed_hour_binary=np.rint(indicators).astype(int).tolist(), binary_failed_hours=binary_count,
                   mip_relative_gap_tolerance=mip_relative_gap,
                   mip_absolute_gap_tolerance=mip_absolute_gap,
                   random_seed=random_seed, threads=threads,
                   time_limit_seconds=time_limit_seconds)
+    return sol, status
+
+
+class _ExcessProgress(ProgressListener):
+    """Bounds apply to excess exact-service permissions, never to reported LOLH."""
+    def __init__(self, weight, secondary_bound):
+        super().__init__()
+        self.weight = weight
+        self.secondary_bound = secondary_bound
+        self.first_certificate = None
+
+    def lower_bound(self, best_bound):
+        # J* <= M e* + Ubar + delta. Round conservatively in hour units.
+        if not np.isfinite(best_bound):
+            return 0
+        return max(0, int(np.ceil((best_bound - self.secondary_bound) / self.weight - 1e-7)))
+
+    def notify_progress(self, data):
+        if self.first_certificate is None and data.has_incumbent:
+            upper = int(np.floor(data.current_objective / self.weight + 1e-7))
+            if self.lower_bound(data.best_bound) == upper:
+                self.first_certificate = dict(seconds=float(data.time), excess_hours=upper)
+
+
+def _solve_target_policy(mdl, variables, load, pue, power, efficiency, target, budget,
+                         time_limit, threads, log_output, absolute_gap, seed):
+    failed = variables["failed_hour"]
+    hours = len(failed)
+    allowed = int(np.floor((1 - target) * hours + 1e-9))
+    max_unserved = hours * load / pue
+    max_throughput = hours * power * (1 / efficiency + efficiency)
+    secondary_bound = max_unserved + budget
+    weight = secondary_bound + 1.0  # one MWh_IT of separation between count bands
+    if not np.isfinite(weight) or weight <= secondary_bound:
+        raise ValueError("Cannot represent a dominant excess-hour coefficient")
+    excess = mdl.continuous_var(lb=0, name="excess_failed_hours")
+    mdl.add_constraint(excess >= mdl.sum(failed) - allowed)
+    throughput_rate = budget / max_throughput if max_throughput > 0 else 0.
+    unserved = mdl.sum(variables["P_unserved_IT_t"])  # one-hour intervals
+    mdl.minimize(weight * excess + unserved + throughput_rate * variables["battery_throughput_mwh"])
+    progress = _ExcessProgress(weight, secondary_bound)
+    # Keep objective in MWh_IT-equivalent and stop on an absolute energy gap.
+    # A relative gap on M*e can conceal many MWh on undersized designs.
+    sol, status = _solve_once(mdl, variables, progress, "max_to_reliability_target",
+        "MWh_IT-equivalent", 1., time_limit, threads, log_output, 0., absolute_gap, seed)
+    stage = status["stages"][0]
+    upper = max(0, status["binary_failed_hours"] - allowed)
+    lower = progress.lower_bound(stage["best_bound"])
+    if lower > upper:
+        raise ValueError("Inconsistent exact-service excess bound and incumbent")
+    first = progress.first_certificate
+    if first is None and lower == upper:
+        first = dict(seconds=stage["seconds"], excess_hours=upper)
+    status.update(reliability_target=target, max_failed_hours=allowed,
+        solver_excess_hours=float(sol.get_value(excess)),
+        battery_throughput_penalty_budget_mwh=budget, throughput_penalty_per_mwh=throughput_rate,
+        max_throughput_mwh=max_throughput, max_unserved_it_mwh=max_unserved,
+        excess_weight_mwh_per_hour=weight, first_excess_certificate=first,
+        certificate=dict(excess_hours_lower_bound=lower, excess_hours_upper_bound=upper,
+                         minimum_excess_certified=lower == upper,
+                         certificate_scope="excess exact-service failed hours above target"))
     return sol, status
 
 
@@ -204,6 +286,21 @@ def ems_cplex_simple_datacenter_max_reliability(
     including rejecting simultaneous charge/discharge above 1e-5 MW, even for
     a CPLEX-feasible time-limit incumbent. No exclusivity binaries are added.
     """
+    return dispatch_inflexible(wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
+        battery_depth_of_discharge, charge_efficiency, battery_initial_soc, facility_load_mw,
+        pue, time_limit_seconds, threads, log_output, beta, kappa, epsilon_mw,
+        mip_relative_gap, mip_absolute_gap, random_seed)
+
+
+def dispatch_inflexible(
+    wind_ts, solar_ts, P_batt_MW, E_batt_MWh, battery_depth_of_discharge, charge_efficiency,
+    battery_initial_soc, facility_load_mw, pue, time_limit_seconds=600, threads=4,
+    log_output=False, beta=.25, kappa=.10, epsilon_mw=.001, mip_relative_gap=1e-4,
+    mip_absolute_gap=1e-6, random_seed=0, *, dispatch_policy="maximum_availability",
+    reliability_target=None, battery_throughput_penalty_budget_mwh=.1,
+):
+    """One solve per candidate. Both policies use the same physical model and extraction."""
+    validate_policy(dispatch_policy, reliability_target, battery_throughput_penalty_budget_mwh)
     if not np.isfinite(facility_load_mw) or facility_load_mw < 0:
         raise ValueError("Facility load must be finite and nonnegative")
     with Model(name="EMS_simple_datacenter_max_reliability") as mdl:
@@ -211,11 +308,16 @@ def ems_cplex_simple_datacenter_max_reliability(
             mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
             battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
             facility_load_mw, pue)
-        calibration = calibrate_penalties(np.asarray(wind_ts) + np.asarray(solar_ts),
-                                          P_batt_MW, charge_efficiency, beta, kappa)
-        sol, status = solve_cplex_simple_datacenter_max_reliability(
-            mdl, variables, calibration, time_limit_seconds, threads, log_output,
-            mip_relative_gap, mip_absolute_gap, random_seed)
+        if dispatch_policy == "maximum_availability":
+            calibration = calibrate_penalties(np.asarray(wind_ts) + np.asarray(solar_ts),
+                                              P_batt_MW, charge_efficiency, beta, kappa)
+            sol, status = solve_cplex_simple_datacenter_max_reliability(
+                mdl, variables, calibration, time_limit_seconds, threads, log_output,
+                mip_relative_gap, mip_absolute_gap, random_seed)
+        else:
+            sol, status = _solve_target_policy(mdl, variables, facility_load_mw, pue,
+                P_batt_MW, charge_efficiency, reliability_target, battery_throughput_penalty_budget_mwh,
+                time_limit_seconds, threads, log_output, mip_absolute_gap, random_seed)
         result = ems_cplex_results_simple_datacenter(sol, variables, status, pue)
     hpp, curt, net, soc, charge, discharge, served_it, unmet_it, unmet, status = result
     wind, pv = np.asarray(wind_ts), np.asarray(solar_ts)
@@ -240,6 +342,22 @@ def ems_cplex_simple_datacenter_max_reliability(
     status["curtailment_mwh"] = float(curt.sum())
     status["battery_throughput_mwh"] = float((charge + discharge).sum())
     status["maximum_simultaneous_power_mw"] = float(np.minimum(charge, discharge).max())
+    if dispatch_policy == "max_to_reliability_target":
+        status["unserved_it_energy_mwh"] = float(unmet_it.sum())
+        status["battery_regularisation_mwh"] = status["throughput_penalty_per_mwh"] * status["battery_throughput_mwh"]
+        secondary = status["unserved_it_energy_mwh"] + status["battery_regularisation_mwh"]
+        stage = status["stages"][0]
+        np.testing.assert_allclose(stage["objective"], secondary
+            + status["excess_weight_mwh_per_hour"] * status["solver_excess_hours"], rtol=1e-10, atol=1e-6)
+        # With certified e*, the global dual bound also bounds U+regularisation
+        # at that count. Avoid reporting a relative gap dominated by M*e.
+        cert = status["certificate"]
+        status["secondary_gap_upper_mwh"] = None
+        if cert["minimum_excess_certified"] and np.isfinite(stage["best_bound"]):
+            floor = stage["best_bound"] - status["excess_weight_mwh_per_hour"] * cert["excess_hours_upper_bound"]
+            status["secondary_gap_upper_mwh"] = max(0., secondary - max(0., floor))
+        status["reported_target_met"] = status["metrics"]["LOLH"] <= status["max_failed_hours"]
+        return result
     status["secondary_objective"] = (calibration["lambda_c"] * status["curtailment_mwh"]
                                       + calibration["lambda_b"] * status["battery_throughput_mwh"])
     if status["secondary_objective"] > calibration["secondary_bound"] + 1e-7:
@@ -372,7 +490,8 @@ def ems_cplex_results_simple_datacenter(sol, variables, solver_status, pue):
 class ems_simple_datacenter_max_reliability:
     def __init__(self, N_time, ems_type='cplex', time_limit_seconds=30, threads=1,
                  beta=.25, kappa=.10, epsilon_mw=.001, mip_relative_gap=1e-4,
-                 random_seed=0):
+                 random_seed=0, dispatch_policy="maximum_availability", reliability_target=None,
+                 battery_throughput_penalty_budget_mwh=.1):
         if ems_type != 'cplex':
             raise ValueError('Only CPLEX is supported')
         self.N_time = int(N_time)
@@ -380,6 +499,10 @@ class ems_simple_datacenter_max_reliability:
                             beta=beta, kappa=kappa, epsilon_mw=epsilon_mw,
                             mip_relative_gap=mip_relative_gap, random_seed=random_seed)
         self.solver_status = None
+        validate_policy(dispatch_policy, reliability_target, battery_throughput_penalty_budget_mwh)
+        if dispatch_policy == "max_to_reliability_target":
+            self.options.update(dispatch_policy=dispatch_policy, reliability_target=reliability_target,
+                                battery_throughput_penalty_budget_mwh=battery_throughput_penalty_budget_mwh)
 
     def compute(self, wind_t, solar_t, b_P, b_E, battery_depth_of_discharge,
                 battery_charge_efficiency, battery_initial_soc, facility_load_mw, pue):
@@ -388,7 +511,8 @@ class ems_simple_datacenter_max_reliability:
             raise ValueError('Generation arrays must have N_time entries')
         values = [np.asarray(v).item() for v in (b_P, b_E, battery_depth_of_discharge,
             battery_charge_efficiency, battery_initial_soc, facility_load_mw, pue)]
-        result = ems_cplex_simple_datacenter_max_reliability(wind_t, solar_t, *values, **self.options)
+        solve = dispatch_inflexible if "dispatch_policy" in self.options else ems_cplex_simple_datacenter_max_reliability
+        result = solve(wind_t, solar_t, *values, **self.options)
         self.solver_status = result[-1]
         return result[:-1]
 

@@ -91,7 +91,14 @@ def validate_dispatch(
     for name in ("served_facility_mw", "unserved_facility_mw"):
         if np.any(h[name] > h["facility_load_mw"] + atol):
             raise ValueError(f"Demand bound violated: {name}")
-    if np.any(np.minimum(h["charge_mw"], h["discharge_mw"]) > atol):
+    overlap = np.minimum(h["charge_mw"], h["discharge_mw"])
+    affected = overlap > atol
+    if solver_status.get("dispatch_policy") == "max_to_reliability_target":
+        maxima["simultaneous_operation"] = dict(
+            warning=bool(np.any(affected)), affected_hours=int(np.count_nonzero(affected)),
+            tolerance_mw=atol, maximum_simultaneous_power_mw=float(max(0., overlap.max())),
+            simultaneous_throughput_mwh=float(2 * dt * overlap[affected].sum()))
+    elif np.any(affected):
         raise ValueError("Simultaneous battery charging/discharging")
     return maxima
 
@@ -101,6 +108,7 @@ def validate_dispatch(
 def validate_result(model, design):
     """Check saved/evaluated physics and economics; below-target is not an error."""
     cfg = model.sim_pars
+    validate_dispatch_policy(cfg, model.solver_status)
     power, duration = design[-2:]
     residuals = validate_dispatch(model.hourly, model.soc_mwh, model.solver_status,
         power, power*duration, cfg["battery_depth_of_discharge"],
@@ -123,6 +131,18 @@ def validate_result(model, design):
                 physical_residuals=residuals, certificate=model.solver_status.get("certificate"))
 
 
+def validate_dispatch_policy(config, solver_status):
+    """Verify policy provenance before using archived dispatch or solver evidence."""
+    policy = config.get("dispatch_policy", "maximum_availability")
+    if solver_status.get("dispatch_policy", "maximum_availability") != policy:
+        raise ValueError("Saved solver policy differs from configuration")
+    if policy == "max_to_reliability_target":
+        if (solver_status["reliability_target"] != config["reliability_target"]
+                or solver_status["battery_throughput_penalty_budget_mwh"]
+                != config.get("battery_throughput_penalty_budget_mwh", .1)):
+            raise ValueError("Target-aware solver settings differ from configuration")
+
+
 def reliability_assessment(checks, solver_status, epsilon_mw, observations=()):
     """Keep solver evidence separate from the tolerance-based acceptance rule."""
     status = solver_status or {}
@@ -134,12 +154,16 @@ def reliability_assessment(checks, solver_status, epsilon_mw, observations=()):
                           "time limit" in str(o.get("status", "")).lower())
                          for o in observations)
         assessment = "UNRESOLVED_NO_VALID_DISPATCH" if unresolved else "INVALID_EVALUATION"
-    elif checks["outer_feasible"]:
-        assessment = "VALIDATED_FEASIBLE"
     else:
         lower = certificate.get("failed_hours_lower_bound")
         excluded = lower is not None and lower > checks["max_failed_hours"]
-        if excluded:
+        if status.get("dispatch_policy") == "max_to_reliability_target":
+            excluded = certificate.get("excess_hours_lower_bound", 0) > 0
+        if checks["outer_feasible"]:
+            assessment = "VALIDATED_FEASIBLE"
+            if status.get("dispatch_policy") != "max_to_reliability_target":
+                excluded = False  # Historical maximum-availability assessment.
+        elif excluded:
             assessment = "BELOW_TARGET_EXACT_SERVICE_CERTIFIED"
         elif status.get("termination") == "TIME_LIMIT_INCUMBENT":
             assessment = "BELOW_TARGET_TIME_LIMIT_UNRESOLVED"

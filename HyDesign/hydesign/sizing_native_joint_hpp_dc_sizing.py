@@ -39,7 +39,10 @@ def prepare_configuration(config_path, overrides=None):
     requested.update(deepcopy(overrides or {}))
     cfg.update(requested)
     cfg.pop('battery_power_fluctuation_penalty',None)
-    cfg['dispatch_policy']='maximum_availability'
+    from hydesign.ems.ems_simple_datacenter_max_reliability import validate_policy
+    cfg.setdefault('dispatch_policy', 'maximum_availability')
+    cfg.setdefault('battery_throughput_penalty_budget_mwh', .1)
+    validate_policy(cfg['dispatch_policy'], cfg['reliability_target'], cfg['battery_throughput_penalty_budget_mwh'])
     cfg.setdefault('pue', 1.15)
     variables = deepcopy(cfg['variables'])
     it = variables.pop(IT_NAME, dict(var_type='design', types='float',
@@ -114,7 +117,8 @@ def write_evaluation_history(records,path,started_at):
                   'joint_penalty_mode','joint_penalty_coefficient','effective_penalty_per_excess_hour',
                   'datacenter_firm_revenue_per_mwh_it'):
             row[k]=r.get(k)
-        for k in ('score','objective','objective_units','reliability_target','lcoe_hpp_eur_per_mwh',
+        for k in ('score','objective','objective_units','reliability_target','dispatch_policy',
+                  'battery_throughput_penalty_budget_mwh','lcoe_hpp_eur_per_mwh',
                   'unpenalized_objective','penalized_objective','reliability_penalty',
                   'max_failed_hours','excess_failed_hours','reliability_penalty_eur_per_year',
                   'penalized_annual_value','ego_minimization_target','physical_validation_passed',
@@ -125,6 +129,13 @@ def write_evaluation_history(records,path,started_at):
             row[k]=(r.get('bounds') or {}).get(k)
         for k in ('solver_status','solver','validation','bounds'):
             row[k]=json.dumps(r.get(k),allow_nan=False)
+        diagnostics = ((r.get('validation') or {}).get('physical_residuals', {})
+                       .get('simultaneous_operation', {}))
+        if diagnostics:
+            row.update(simultaneous_operation_warning=diagnostics['warning'],
+                       simultaneous_hours=diagnostics['affected_hours'],
+                       maximum_simultaneous_power_mw=diagnostics['maximum_simultaneous_power_mw'],
+                       simultaneous_throughput_mwh=diagnostics['simultaneous_throughput_mwh'])
         rows.append(row)
     columns=list(dict.fromkeys(k for row in rows for k in row)) or ['evaluation_index','status',*SCALAR_OUTPUTS]
     with Path(path).open('w',encoding='utf8',newline='') as stream:
@@ -238,6 +249,9 @@ def independently_validate(records,inputs,variables,run_dir):
             active='fixed' if var['var_type']=='fixed' else ('lower' if abs(d[-1]-lo)<1e-6 else
                     'upper' if abs(d[-1]-hi)<1e-6 else None)
             best=dict(design=d,metrics=r['metrics'],economics=economics,scoring=scoring,
+                dispatch_policy=cfg.get('dispatch_policy','maximum_availability'),
+                reliability_target=cfg['reliability_target'],
+                battery_throughput_penalty_budget_mwh=cfg.get('battery_throughput_penalty_budget_mwh',.1),
                 validation=checks,physical_validation_passed=True,solver_status=r['solver_status'],
                 reliability_assessment=r.get('reliability_assessment'),it_capacity_bound=active,
                 lcoe_hpp_eur_per_mwh=r.get('lcoe_hpp_eur_per_mwh'),

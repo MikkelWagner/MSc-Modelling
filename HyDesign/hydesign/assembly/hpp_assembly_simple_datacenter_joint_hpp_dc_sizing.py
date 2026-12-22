@@ -431,6 +431,8 @@ class hpp_model_simple_datacenter_joint_hpp_dc_sizing(PhysicalModel):
             it_capacity_mw=design[-1] if len(design)==12 else None,
             facility_load_mw=economics.get('facility_load_mw'),pue=self.sim_pars['pue'],
             reliability_target=self.sim_pars['reliability_target'],
+            dispatch_policy=self.sim_pars.get('dispatch_policy','maximum_availability'),
+            battery_throughput_penalty_budget_mwh=self.sim_pars.get('battery_throughput_penalty_budget_mwh',.1),
             annualized_cost_hpp=economics.get('annualized_cost_hpp'),
             lcoe_hpp_eur_per_mwh=(economics['annualized_cost_hpp']/economics['served_facility_energy_mwh']
                                 if economics.get('served_facility_energy_mwh',0)>0 else None),

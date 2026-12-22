@@ -33,7 +33,9 @@ battery_initial_soc: 0.5 # Terminal SOC also 50%, with every transition connecte
 # EMS and data center -- no external grid or degradation
 # --------------------------------------------------------------------------------------------
 ems_type: cplex
-ems_time_limit_seconds: 30 # Shared dispatch limit; HPP search also caps by remaining outer time
+dispatch_policy: maximum_availability # Alternative: max_to_reliability_target
+battery_throughput_penalty_budget_mwh: 0.1 # Target policy only, equivalent MWh_IT per operating year
+ems_time_limit_seconds: 60 # Shared dispatch limit; HPP search also caps by remaining outer time
 ems_threads: 1
 # lambda_B: MWh_IT per MW of adjacent AC net battery-power change (hours).
 # Fixed/basic EMS: served IT MWh - lambda_B * sum(abs(diff(discharge-charge))).

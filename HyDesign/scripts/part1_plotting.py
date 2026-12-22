@@ -131,7 +131,7 @@ def load_run(path, label=None, weather=None):
                 hourly = None
             else:
                 h = {k: hourly[k].to_numpy() for k in hourly}
-                validate_dispatch(h, soc, best.get("solver_status", {}), row["battery_MW"],
+                residuals = validate_dispatch(h, soc, best.get("solver_status", {}), row["battery_MW"],
                                   row["battery_MWh"], **{k: settings[k] for k in required})
                 calculated = firm_load_metrics(h["unserved_facility_mw"], epsilon_mw=metrics["epsilon_mw"])
                 for k in ("LOLH", "EENS", "firm_reliability"):
@@ -139,10 +139,15 @@ def load_run(path, label=None, weather=None):
                 np.testing.assert_allclose(h["facility_load_mw"], demand, atol=1e-6)
                 if "served_facility_energy_mwh" in econ:
                     np.testing.assert_allclose(h["served_facility_mw"].sum(), econ["served_facility_energy_mwh"], rtol=1e-8)
-                hourly["direct_renewable_mw"] = hourly.served_facility_mw - hourly.discharge_mw
-                if hourly.direct_renewable_mw.min() < -1e-5:
-                    raise ValueError("Battery discharge cannot be attributed entirely to DC supply")
-                hourly["direct_renewable_mw"] = hourly.direct_renewable_mw.clip(lower=0)
+                if residuals.get("simultaneous_operation", {}).get("warning"):
+                    notes.append("Validated target-aware dispatch has simultaneous battery flows. "
+                                 "Skipping dispatch plots that attribute all discharge to facility supply.")
+                    hourly = None
+                else:
+                    hourly["direct_renewable_mw"] = hourly.served_facility_mw - hourly.discharge_mw
+                    if hourly.direct_renewable_mw.min() < -1e-5:
+                        raise ValueError("Battery discharge cannot be attributed entirely to DC supply")
+                    hourly["direct_renewable_mw"] = hourly.direct_renewable_mw.clip(lower=0)
         if not (np.isfinite(row["reliability_target"]) and
                 row["achieved_reliability"] + 1e-12 >= row["reliability_target"]):
             raise ValueError("Saved final design does not meet its requested reliability")

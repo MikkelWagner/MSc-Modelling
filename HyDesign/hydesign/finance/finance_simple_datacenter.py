@@ -301,7 +301,7 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     overrides; the original saved files are never changed. Stored absolute archive
     paths are supported, with a portable run-directory/evaluations fallback.
     """
-    from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
+    from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch, validate_dispatch_policy
     from hydesign.thesis_paths import _output_path
 
     result_path = _output_path(result_path)
@@ -321,6 +321,7 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     if len(hourly["wind_mw"]) != 8760:
         raise ValueError("Expected a complete hourly representative year")
     np.testing.assert_allclose(hourly["facility_load_mw"], d[-1] * old_config["pue"])
+    validate_dispatch_policy(old_config, best["solver_status"])
     residuals = validate_dispatch(hourly, soc, best["solver_status"], d[9], d[9] * d[10],
         old_config["battery_depth_of_discharge"], old_config["battery_charge_efficiency"],
         old_config["battery_initial_soc"], old_config["pue"])
@@ -339,6 +340,10 @@ def evaluate_saved_finance(result_path, config, overrides=None):
             np.testing.assert_allclose(value, best["economics"][name], rtol=1e-10, atol=1e-5, err_msg=name)
     effective = deepcopy(config)
     effective.update(deepcopy(overrides or {}))
+    for key, default in (("dispatch_policy", "maximum_availability"),
+                         ("battery_throughput_penalty_budget_mwh", .1),
+                         ("reliability_target", old_config["reliability_target"])):
+        effective[key] = old_config.get(key, default)
     # Saved operation cannot be reinterpreted with changed PUE or battery physics.
     for key in ("pue", "battery_charge_efficiency", "battery_depth_of_discharge", "battery_initial_soc"):
         if effective[key] != old_config[key]:
@@ -407,7 +412,7 @@ def validate_saved_assembly_finance(case, config_path):
     model = hpp_model_simple_datacenter_joint_hpp_dc_sizing(
         **physical_inputs(config_path, cfg, directory), variables=variables)
     try:
-        with patch.object(ems_interface, 'ems_cplex_simple_datacenter_max_reliability', replay):
+        with patch.object(ems_interface, 'dispatch_inflexible', replay):
             outputs = model.evaluate(*design)
         if model.candidate_status != 'FEASIBLE':
             raise AssertionError(model.candidate_error or model.candidate_status)

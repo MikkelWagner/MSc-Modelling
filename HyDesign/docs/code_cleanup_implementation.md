@@ -389,3 +389,65 @@ The implementation was committed and pushed as `66fb650432f57ffbf46263672051dceb
 Before finalization, local and GitHub `clean_up` both pointed to `66fb650`; the accidentally created results commit was absent from branch history after the user's reset. The pre-cleanup checkpoint `88ee0e5a8644f371a2c516321a70a1286d581e3e` remains its direct parent and recoverable through GitHub. Root-level downloaded archives and scheduler `.out`/`.err` files are now ignored, alongside the existing results-directory rules. All local results and archives remain untouched and are excluded from the final documentation commit. Five older archives already tracked in earlier history are outside this documentation-only scope; ignore rules do not retroactively untrack them.
 
 No merge or history rewrite is performed. Restore any retired method from the pre-cleanup Git checkpoint rather than creating duplicate legacy source folders.
+
+## 11. Target-aware inflexible dispatch
+
+Local implementation and validation on 2026-12-16, branch `workload_flexibility`, starting from `inflexible-baseline-v1` (`f4197ea`). Both policies evaluate constant facility demand over the same representative year. To select the new policy in the [shared YAML](../hydesign/examples/thesis_simple_datacenter/simple_datacenter.yml) or [fixed-evaluation notebook](notebooks/simple_datacenter_fixed_evaluation.ipynb), use
+
+```yaml
+dispatch_policy: max_to_reliability_target
+battery_throughput_penalty_budget_mwh: 0.1
+```
+
+Omitting the selector or choosing `maximum_availability` selects the validated baseline. It keeps its original count objective, curtailment and throughput coefficients, CPLEX stopping criteria and strict battery validation. A historical archive without a policy field is read as this baseline.
+
+### Single-solve objective and evidence
+
+Let $T$ count hourly intervals, $L$ be facility MW, $p$ be PUE and $z_t$ the existing exact-service failure permission. The [EMS](../hydesign/ems/ems_simple_datacenter_max_reliability.py) adds one continuous variable $e\ge0$ and one row $e\ge\sum_t z_t-H$, where $H=\lfloor(1-R)T+10^{-9}\rfloor$. It minimizes $Me+U+\delta Q/\bar Q$. Here $U$ is total unserved MWh_IT, $Q$ is AC charge plus discharge in MWh, $\bar Q=T(P_b/\eta+P_b\eta)$ and $\bar U=TL/p$. At zero battery power the throughput term is zero. At zero budget the solver minimizes unserved energy within the minimum excess count. Curtailment remains in the electrical balance and saved dispatch. Revenue uses actual served IT energy.
+
+The implementation takes $M=\bar U+\delta+1$ in MWh_IT-equivalent per excess hour. For an optimal assignment of the continuous slack, excess is integer. Improving it by one dominates the entire secondary range. At equal minimum excess, the loss of served IT energy relative to zero regularisation is at most $\delta$ at mathematical optimality. That guarantee alone gives no bound on the loss from a time-limited incumbent.
+
+The target policy uses unscaled MWh_IT-equivalent, relative MIP gap zero, absolute gap $10^{-6}$ and the existing per-design time limit. This avoids early termination from a small relative gap on a large unavoidable $Me$. The finite time limit still applies even when the absolute tolerance is unattainable. From lower bound $B$, the EMS derives a conservative excess lower bound by rounding $(B-\bar U-\delta)/M$ up with a numerical guard. It records the incumbent excess upper bound, first minimum-excess certificate, solver termination and, when excess is certified, the remaining upper bound on the regularised energy gap. Under this policy certifying zero excess establishes target attainment under exact-service scheduling. It does not certify maximum availability.
+
+The outer adapter and independent recovery compute failed hours from reconstructed unmet facility power strictly above the configured tolerance. An unused binary permission and a sub-tolerance physical shortfall can both produce differences between binary count and reported LOLH. Financial scoring retains the existing excess-hour penalty based on physical LOLH and the unpenalized NPV over discounted lifetime CAPEX for feasible recovery.
+
+### Battery diagnostics and replay
+
+All prior balance, SOC, endpoint and power validation tolerances apply. For the target policy, $m_t=\min(c_t,d_t)$ gives the overlap power. The warning records the count of hours with $m_t>10^{-5}$ MW, the maximum overlap power over all hours and $2\sum_{t:m_t>10^{-5}}m_t\Delta t$ in MWh. The factor of two counts both directions of the overlapping flow. Gross battery throughput separately includes all charge and discharge. The validator preserves the optimized hourly arrays. Search history, recovered validation and finance replay expose the warning. The Part 1 loader skips source-attribution plots when overlapping flows make that decomposition ambiguous.
+
+The shared physical assembly forwards policy options. The joint adapter records effective settings, the runner saves them and recovers eligible candidates, and the finance replay substitutes archived dispatch at the common EMS boundary. The finance equations, native EGO and outer penalty calculation are shared across policies.
+
+### Local fixed-design comparison
+
+Research question: how does dispatch policy affect service and economics at fixed capacities? Both designs used the shared Denmark_good_solar hourly input, 16 MW facility demand, PUE 1.15, EUR 800/MWh_IT, 99.9% reliability, 0.001 MW tolerance, one CPLEX thread, seed zero and 30 seconds per solve. No sizing variables were optimized. The reference reproduces the capacities of HPC job 30658701 (70 MW wind, 98.8384 MW PV AC, 26.1266 MW / 795.9281 MWh BESS). The undersized case is the cleanup regression design (100 MW wind, 180 MW PV AC, 25 MW / 200 MWh BESS).
+
+| Design and policy | Failed hours | Reliability | Served MWh_IT | EENS, facility MWh | Curtailment MWh | Battery throughput MWh | Revenue MEUR | NPV/PV(CAPEX) | CPLEX seconds |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Reference, maximum availability | 7 | 99.92009% | 121784.681 | 107.617 | 214131.803 | 44207.186 | 97.427744 | 0.178969 | 10.55 |
+| Reference, target-aware | 8 | 99.90868% | 121784.681 | 107.617 | 214131.803 | 44207.186 | 97.427744 | 0.178969 | 1.23 |
+| Undersized, maximum availability | 90 | 98.97260% | 120816.388 | 1221.154 | 419164.944 | 29274.102 | 96.653110 | 0.154915 | 30.05 |
+| Undersized, target-aware | 90 | 98.97260% | 120816.388 | 1221.154 | 419164.944 | 29274.102 | 96.653110 | 0.154915 | 30.05 |
+
+Both reference solves finished optimal within solver tolerances and passed independent saved-dispatch recovery and financial replay with CPLEX disabled during replay. Both undersized dispatches passed physical validation and remained below target. The baseline bounded minimum exact failures at 87–90. The target-aware solve bounded minimum exact excess at 78–82 above eight allowed failures. Both produced the same outer penalized score (0.032366). Timings are local observations from two fixed designs.
+
+All four dispatches above had zero simultaneous-operation hours. A separate all-fixed production-runner comparison at the reference design disabled the target-policy regulariser. With zero budget, throughput increased to 45336.484 MWh, with 21 overlap hours, 20.641 MW maximum overlap and 366.491 MWh simultaneous throughput. With the 0.1 budget, throughput was 44207.186 MWh, overlap was zero and the realized objective contribution was 0.009630 MWh_IT-equivalent. Both delivered the same IT energy and had eight physical failures. Both passed independent recovery and finance replay. This demonstrates an effect at the reference design. A positive budget provides no universal guarantee of zero overlap in numerical incumbents.
+
+Local evidence is under `results/validation/target_ems/20261216_111030Z/`, including `comparison.json`, `budget_comparison.json`, effective configurations, dispatch archives and solver bounds. The two baseline LP/solver-parameter fingerprints matched the cleanup archive, and all hourly arrays and SOC of the undersized baseline matched its archived regression dispatch exactly. No HPC study was run.
+
+The pre-change suite passed all 133 tests in 111.886 seconds. The complete updated suite passed all 141 tests in 129.682 seconds, including eight new policy tests. Coverage includes default versus explicit baseline parity, attainable and unattainable targets, energy versus reliability, zero storage, zero regularisation, bounded regularisation, unused failure permissions, the reporting threshold, timeout evidence, configuration selection and simultaneous-operation diagnostics with continued balance enforcement. Logs are `results/logs/target_policy_pre_verified.log` and `results/logs/target_policy_post_tests.log`. The first sandboxed baseline attempt encountered four EI permission errors and one process-timeout failure. The passing baseline and final suites used normal Windows process permissions and short test-only temporary result roots.
+
+Implementation changes are confined to the following existing files.
+
+| Files | Change |
+|---|---|
+| `hydesign/ems/ems_simple_datacenter_max_reliability.py` | Policy validation, shared single-solve configuration, target objective, progress and certificates, and the shared dispatch entry point |
+| `hydesign/assembly/hpp_assembly_simple_datacenter_with_hpp_cost_max_reliability.py` and `hpp_assembly_simple_datacenter_joint_hpp_dc_sizing.py` | Forward and record the selected policy, target and budget |
+| `hydesign/metrics_simple_datacenter.py` | Policy-specific simultaneous-operation diagnostics and excess-certificate interpretation, with archive policy checks |
+| `hydesign/sizing_native_joint_hpp_dc_sizing.py` | Honor the configuration selector and retain effective settings and warnings in history and recovered results |
+| `hydesign/finance/finance_simple_datacenter.py` | Preserve saved operational assumptions and replay either policy through the common dispatch boundary |
+| `hydesign/examples/thesis_simple_datacenter/simple_datacenter.yml` and `docs/notebooks/simple_datacenter_fixed_evaluation.ipynb` | Configuration defaults, a selectable-policy example and visible validation evidence |
+| `hydesign/tests/test_simple_datacenter_max_reliability.py` | Eight deterministic regression tests for the new policy |
+| `scripts/part1_plotting.py` | Keep validated designs available for financial/capacity plots and report when simultaneous flows prevent source-attribution plots |
+| Outer `AGENTS.md` and this report | Implementation status, formulation, validation evidence and limitations |
+
+The absolute-gap choice is specific to the target policy. Its nominal $10^{-6}$ MWh_IT stopping tolerance is much smaller than the 0.1 MWh_IT regularisation budget. A timeout may leave a substantially larger service gap, as the undersized example demonstrates. The regularisation proof concerns mathematical optima at the same minimum excess count. The small annual throughput coefficient and floating-point tolerances still require inspection of the saved diagnostics. The baseline tag and main development branch remain at `f4197ea`; the extension is available as uncommitted changes for review.

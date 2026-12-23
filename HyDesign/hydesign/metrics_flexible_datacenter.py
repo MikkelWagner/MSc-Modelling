@@ -62,6 +62,7 @@ def validate_workload(hourly, soc, status, *, capacity, wcr, flexible_share, del
                 firm_reliability=1-failed/n_firm if n_firm else None,
                 flexible_reliability=fraction,
                 flexible_target_shortfall_mwh=deficit,
+                flexible_shortfall_hours=n*deficit/flexible_volume if flexible_volume else 0.,
                 flexible_target_shortfall_pct=100*deficit/flexible_volume if flexible_volume else None,
                 firm_arrivals_mwh=float(firm.sum()), flexible_arrivals_mwh=flexible_volume,
                 firm_processed_mwh=float(immediate.sum()), flexible_processed_mwh=float(shifted.sum()),

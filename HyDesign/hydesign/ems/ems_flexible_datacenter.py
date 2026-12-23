@@ -40,6 +40,32 @@ def validate_workload_options(wcr, flexible_share, delay_hours, flexible_target,
         raise ValueError("delay_hours must be a nonnegative integer")
 
 
+def priority_certificate(status):
+    """Bound discrete EMS priorities using the global CPLEX lower bound.
+
+    At optimum the excess slack equals an integer permission count. With a
+    positive quota, J = (B+1)*(2*excess + miss) + g, 0 <= g <= B.
+    Without a quota the index is just excess. These are exact-service
+    permissions, distinct from reported failures under the MW tolerance.
+    """
+    quota = status["flexible_quota_weight"] > 0
+    stride = 2 if quota else 1
+    upper = stride*status["excess_firm_permissions"] + status["flexible_quota_missed"]
+    bound = status["stages"][0]["best_bound"]
+    operating = status["operating_cost_bound_mwh"]
+    lower = 0
+    if np.isfinite(bound):
+        # Conservative rounding in index units, as in the target-aware firm EMS.
+        lower = max(0, int(np.ceil((bound-operating)/(operating+1.) - 1e-7)))
+    if lower > upper:
+        raise ValueError("Inconsistent workload priority bound and incumbent")
+    return dict(priority_index_lower_bound=lower, priority_index_upper_bound=upper,
+                excess_hours_lower_bound=lower//stride, excess_hours_upper_bound=upper//stride,
+                minimum_excess_certified=lower//stride == upper//stride,
+                quota_priority_certified=(lower == upper) if quota else None,
+                certificate_scope="Exact-service excess permissions followed by binary quota miss")
+
+
 def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_soc,
                             capacity, pue, *, wcr, flexible_share, delay_hours,
                             reliability_target, flexible_target, epsilon_mw=.001,
@@ -152,6 +178,7 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
                           battery_regularisation_mwh=rate*throughput,
                           throughput_penalty_per_mwh=rate,
                           workload_policy="firm_first")
+            status["certificate"] = priority_certificate(status)
     status.update(backlog_penalty_budget_mwh=backlog_penalty_budget_mwh,
                   backlog_bound_mwh_hours=backlog_bound,
                   backlog_mwh_hours=float(backlog.sum()),

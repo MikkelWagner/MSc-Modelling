@@ -10,7 +10,10 @@ from uuid import uuid4
 import numpy as np
 import pandas as pd
 
-from hydesign.assembly.hpp_assembly_flexible_datacenter import HPPFlexibleDatacenter, workload_revenue
+from hydesign.assembly.hpp_assembly_flexible_datacenter import (
+    DEFAULT_BETA, HPPFlexibleDatacenter, sizing_bounds, sizing_objective, validate_design, workload_revenue,
+)
+from hydesign.metrics_simple_datacenter import validate_dispatch_policy
 from hydesign.ems.ems_flexible_datacenter import validate_workload_options
 from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
     IT_NAME, RATIO_OBJECTIVE, VARIABLE_NAMES,
@@ -36,6 +39,30 @@ def read_dispatch(record, directory):
         return {key: data[key] for key in data.files}
 
 
+def evaluation_row(record):
+    """Flat, replayable calibration inputs and solver evidence for a completed evaluation."""
+    row = dict(zip(VARIABLE_NAMES, record["design"]))
+    for key in ("status", "pid", "completed_at", "seconds", "sizing_score", "physical_validation_passed",
+                "dispatch_file", "dispatch_sha256", "error"):
+        row[key] = record.get(key)
+    if not record.get("economics"):
+        return row
+    for field in ("metrics", "economics", "scoring"):
+        row.update({k: v for k, v in record.get(field, {}).items() if not isinstance(v, dict)})
+    solver = record["solver_status"]
+    stage = solver["stages"][0]
+    row.update(solver_termination=solver["termination"], solver_optimal=solver["optimal"],
+               cplex_seconds=stage["seconds"], cplex_status_code=stage["status_code"],
+               ems_objective=stage["objective"], ems_best_bound=stage["best_bound"])
+    for key in ("absolute_objective_gap", "binary_failed_hours", "flexible_quota_missed",
+                "backlog_penalty_budget_mwh", "backlog_penalty_mwh", "battery_regularisation_mwh",
+                "battery_throughput_penalty_budget_mwh", "battery_throughput_mwh"):
+        if key in solver:
+            row[key] = solver[key]
+    row.update(solver.get("certificate") or {})
+    return row
+
+
 def export_csv(result):
     """Write missing CSVs without overwriting an archived run's original exports."""
     record = result.get("fixed") or result.get("best")
@@ -52,18 +79,13 @@ def export_csv(result):
     hourly["soc_start_mwh"] = soc[:-1]
     hourly["soc_end_mwh"] = soc[1:]
     cfg, solver = result["configuration"], record["solver_status"]
-    summary = dict(zip(VARIABLE_NAMES, record["design"]))
+    summary = evaluation_row(record)
     summary.update({k: cfg[k] for k in ("wcr", "pue", "flexible_share", "delay_hours",
         "reliability_target", "flexible_target", "epsilon_mw", "datacenter_firm_revenue_per_mwh_it")})
-    summary.update({k: v for k, v in record["metrics"].items() if not isinstance(v, dict)})
-    summary.update(record["economics"])
     summary.update(workload_revenue(cfg, record["metrics"]))
-    summary.update(run_directory=str(directory), sizing_score=record.get("sizing_score"),
-        independently_validated=record.get("independently_validated", False),
-        solver_termination=solver["termination"], cplex_seconds=solver["stages"][0]["seconds"],
-        backlog_penalty_budget_mwh=solver.get("backlog_penalty_budget_mwh", 0.),
-        backlog_penalty_mwh=solver.get("backlog_penalty_mwh", 0.),
-        absolute_objective_gap=solver.get("absolute_objective_gap"))
+    summary.update(run_directory=str(directory), independently_validated=record.get("independently_validated", False),
+                   evaluated_designs=result.get("evaluated_designs"), run_seconds=result.get("seconds"),
+                   final_status=result.get("final_status"))
     # Backfill historical exports only with diagnostics actually recorded at solve time.
     summary.update({k: v for k, v in solver.items() if k.startswith("flexible_deficit_")})
     out.mkdir(exist_ok=True)
@@ -84,9 +106,11 @@ def fixed_variables(capacity):
     return variables
 
 
-def replay(record, directory, cfg):
+def replay(record, directory, cfg, bounds=None):
     """Independently recover service and lifetime economics from archived hourly operation."""
     d = record["design"]
+    validate_design(d, cfg["variables"])
+    validate_dispatch_policy(cfg, record["solver_status"])
     hourly = read_dispatch(record, directory)
     soc = hourly.pop("soc_mwh")
     if len(hourly["wind_mw"]) != 8760:
@@ -126,26 +150,90 @@ def replay(record, directory, cfg):
     finance = dict(zip(OUTPUT_NAMES, model.compute(**inputs)))
     for k in ("Revenue_dc", "NPV_system", "CAPEX_PV_system", RATIO_OBJECTIVE):
         np.testing.assert_allclose(record["economics"][k], finance[k], rtol=1e-10, atol=1e-7)
+    # Historical records predate the combined objective. Preserve their original scoring.
+    if "flexible_penalty_beta" in cfg:
+        if bounds is None:
+            bounds = sizing_bounds(cfg, cfg["variables"])
+        rebuilt = dict(costs, **{key: finance[key] for key in ("Revenue_dc", "NPV_system",
+                                                              "CAPEX_PV_system", RATIO_OBJECTIVE)})
+        rebuilt["net_annual_value_system"] = (finance["Revenue_dc"] - costs["annualized_cost_hpp"]
+                                               - costs["annualized_cost_dc"])
+        scoring = sizing_objective(rebuilt, metrics, cfg["reliability_target"], bounds)
+        for key, value in scoring.items():
+            np.testing.assert_allclose(record["scoring"][key], value, rtol=1e-10, atol=1e-10, err_msg=key)
+        np.testing.assert_allclose(record["sizing_score"], scoring["penalized_objective"], rtol=1e-10, atol=1e-10)
+        for key, value in metrics.items():
+            if key != "physical_residuals":
+                if value is None:
+                    if record["metrics"][key] is not None:
+                        raise ValueError(f"Inactive class has a reported {key}")
+                else:
+                    np.testing.assert_allclose(record["metrics"][key], value, rtol=1e-10, atol=1e-9, err_msg=key)
+        if not record["physical_validation_passed"] or record["status"] != (
+                "FEASIBLE" if metrics["targets_met"] else "BELOW_TARGET"):
+            raise ValueError("Archived candidate classification differs from replay")
     return dict(record, metrics=metrics, independently_validated=True)
+
+
+def recover(evaluations, cfg, bounds, sizing, started_at):
+    """Rank by economics and independently replay in descending order until accepted."""
+    rows, candidates, errors = [], [], []
+    for path in evaluations.glob("*.json"):
+        try:
+            record = json.loads(path.read_bytes())
+            row = evaluation_row(record)
+            row.update(record_file=path.name, elapsed_seconds=row["completed_at"]-started_at)
+            rows.append(row)
+            if record.get("economics") and (not sizing or row["targets_met"]):
+                candidates.append((row[RATIO_OBJECTIVE], path))
+        except (ValueError, KeyError, TypeError, OSError) as exc:
+            if not sizing:
+                raise
+            errors.append(dict(record_file=path.name, error=str(exc)))
+    rows.sort(key=lambda r: r["completed_at"])
+    if rows:
+        history = pd.DataFrame(rows)
+        history.insert(0, "evaluation_index", np.arange(1, len(rows)+1))
+        history.to_csv(evaluations.parent / "evaluations.csv", index=False)
+    fixed = best = None
+    for _, path in sorted(candidates, reverse=True):
+        try:
+            recovered = replay(json.loads(path.read_bytes()), evaluations, cfg, bounds)
+        except (ValueError, KeyError, TypeError, OSError, AssertionError) as exc:
+            if not sizing:
+                raise
+            errors.append(dict(record_file=path.name, error=str(exc)))
+            continue
+        if not sizing:
+            fixed = recovered
+        if recovered["metrics"]["targets_met"]:
+            best = recovered
+            break
+    return dict(fixed=fixed, best=best, evaluated_designs=len(rows), recovery_errors=errors,
+                feasible_evaluations=sum(r["status"] == "FEASIBLE" for r in rows),
+                below_target_evaluations=sum(r["status"] == "BELOW_TARGET" for r in rows),
+                invalid_evaluations=sum(not r["physical_validation_passed"] for r in rows),
+                time_limited_evaluations=sum(r.get("solver_termination") == "TIME_LIMIT_INCUMBENT" for r in rows),
+                final_status=("VALIDATED_FEASIBLE_INCUMBENT" if best else
+                              "VALIDATED_BELOW_TARGET" if fixed else "NO_VALIDATED_FEASIBLE_SOLUTION_FOUND"))
 
 
 def run_flexible_datacenter(*, variables, wcr, flexible_share, delay_hours, flexible_target,
                             reliability_target, backlog_penalty_budget_mwh=0.,
-                            flexible_revenue_factor=1., **overrides):
+                            flexible_revenue_factor=1., flexible_penalty_beta=DEFAULT_BETA, **overrides):
     """Use the shared financial YAML and joint fixed/design variable conventions."""
     if "flexible_deficit_weight" in overrides:
         raise ValueError("flexible_deficit_weight is an archived setting only. Remove it for new runs.")
     validate_workload_options(wcr, flexible_share, delay_hours, flexible_target, flexible_revenue_factor)
     cfg = prepare_configuration(CONFIG, dict(overrides, variables=variables, wcr=wcr,
         backlog_penalty_budget_mwh=backlog_penalty_budget_mwh,
-        flexible_revenue_factor=flexible_revenue_factor,
+        flexible_revenue_factor=flexible_revenue_factor, flexible_penalty_beta=flexible_penalty_beta,
         flexible_share=flexible_share, delay_hours=delay_hours, flexible_target=flexible_target,
         reliability_target=reliability_target, dispatch_policy="max_to_reliability_target",
         joint_sizing_objective=RATIO_OBJECTIVE), fixed_firm_load=False)
     sizing = any(v["var_type"] == "design" for v in cfg["variables"].values())
-    if sizing and wcr*flexible_share*flexible_target > 0:
-        raise ValueError("Flexible-class production sizing awaits approval of shortfall scoring. "
-                         "Use fixed variables for matched dispatch comparisons.")
+    bounds = sizing_bounds(cfg, cfg["variables"])
+    started_at = time.time()
     started = time.monotonic()
     root = output_directory(overrides.get("hpp_sizing_output_dir") or results_path("optimization/flexible_datacenter"))
     directory = root / (datetime.now(timezone.utc).strftime("%Y%m%d_%H%M%SZ_")+uuid4().hex[:8])
@@ -153,7 +241,8 @@ def run_flexible_datacenter(*, variables, wcr, flexible_share, delay_hours, flex
     evaluations.mkdir(parents=True)
     cfg["hpp_sizing_output_dir"] = str(root)
     inputs = physical_inputs(CONFIG, cfg, directory)
-    request = dict(configuration=cfg, run_directory=str(directory), physical_inputs=inputs)
+    inputs.pop("ego_update_ei_incumbent", None)
+    request = dict(configuration=cfg, run_directory=str(directory), physical_inputs=inputs, economic_bounds=bounds)
     write_json_atomic(directory/"configuration.json", request)
     if sizing:
         outcome = _run_phase("search", request, cfg, directory, module=MODULE)
@@ -170,28 +259,12 @@ def run_flexible_datacenter(*, variables, wcr, flexible_share, delay_hours, flex
         finally:
             model.prob.cleanup()
         outcome = dict(status="FIXED_DESIGN_EVALUATED")
-    best = fixed = None
-    records = [json.loads(p.read_text(encoding="utf8")) for p in evaluations.glob("*.json")]
-    candidates = [r for r in records if r.get("economics") is not None]
-    recovery_errors = []
-    for record in sorted(candidates, key=lambda r: r["economics"][RATIO_OBJECTIVE], reverse=True):
-        if sizing and not record["metrics"]["targets_met"]:
-            continue
-        try:
-            recovered = replay(record, evaluations, cfg)
-        except (ValueError, KeyError, OSError, AssertionError) as exc:
-            if not sizing:
-                raise
-            recovery_errors.append(dict(dispatch_file=record["dispatch_file"], error=str(exc)))
-            continue
-        if not sizing:
-            fixed = recovered
-        if recovered["metrics"]["targets_met"]:
-            best = recovered
-            break
-    result = dict(run_directory=str(directory), configuration=cfg, search=outcome, fixed=fixed, best=best,
-                  evaluated_designs=len(records), recovery_errors=recovery_errors,
-                  seconds=time.monotonic()-started)
+    recovery_start = time.monotonic()
+    recovered = recover(evaluations, cfg, bounds, sizing, outcome.get("started_at", started_at))
+    result = dict(run_directory=str(directory), configuration=cfg, search=outcome, sizing=sizing,
+                  objective=RATIO_OBJECTIVE, economic_bounds=bounds, globally_optimal=False,
+                  recovery_seconds=time.monotonic()-recovery_start,
+                  seconds=time.monotonic()-started, **recovered)
     write_json_atomic(directory/"result.json", result)
     export_csv(result)
     return result

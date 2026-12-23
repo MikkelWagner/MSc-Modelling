@@ -1,4 +1,8 @@
 """Small dispatch, queue-oracle, accounting and sizing-checkpoint regressions."""
+import json
+from os import getpid
+from pathlib import Path
+from tempfile import TemporaryDirectory
 import unittest
 from unittest.mock import patch
 
@@ -7,7 +11,16 @@ from docplex.mp.model import Model
 
 from hydesign.ems.ems_flexible_datacenter import add_queue, ems_flexible_datacenter
 from hydesign.ems.ems_simple_datacenter_max_reliability import dispatch_inflexible
-from hydesign.sizing_flexible_datacenter import fixed_variables, run_flexible_datacenter
+from hydesign.assembly.hpp_assembly_flexible_datacenter import (
+    HPPFlexibleDatacenter, sizing_bounds, sizing_objective,
+)
+from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
+    objective_values, invalid_objective, RATIO_OBJECTIVE,
+)
+from hydesign.ems.ems_flexible_datacenter import priority_certificate
+from hydesign.sizing_flexible_datacenter import (
+    CONFIG, fixed_variables, prepare_configuration, recover, run_flexible_datacenter,
+)
 
 
 def dispatch(wind, *, share=1., delay=1, capacity=2., wcr=.5, pue=1., **options):
@@ -126,6 +139,8 @@ class DispatchTests(unittest.TestCase):
         self.assertAlmostEqual(m["firm_processed_mwh"], .5)
         self.assertAlmostEqual(m["flexible_target_shortfall_mwh"], .5)
         self.assertAlmostEqual(m["flexible_target_shortfall_pct"], 50.)
+        self.assertAlmostEqual(m["flexible_shortfall_hours"], 1.)
+        self.assertTrue(status["certificate"]["quota_priority_certified"])
         self.assertEqual(status["flexible_quota_missed"], 1)
         self.assertGreater(status["firm_weight"], status["flexible_quota_weight"]
                            + status["operating_cost_bound_mwh"])
@@ -160,6 +175,8 @@ class DispatchTests(unittest.TestCase):
         self.assertTrue(empty["targets_met"])
         self.assertIsNone(empty["firm_reliability"])
         self.assertIsNone(empty["flexible_reliability"])
+        self.assertEqual(empty["flexible_shortfall_hours"], 0.)
+        self.assertEqual(empty["excess_firm_hours"], 0)
         self.assertIsNone(status["reported_target_met"])
         _, _, _, firm = dispatch([1.9991, 1.9989], share=0., capacity=1., wcr=1., pue=2.)
         self.assertEqual(firm["failed_firm_hours"], 1)
@@ -188,11 +205,113 @@ class DispatchTests(unittest.TestCase):
                 delay_hours=0, reliability_target=1., flexible_target=1., epsilon_mw=.001,
                 pue=1., power=0, energy=0, depth=1, efficiency=1, initial_soc=0)
 
-    def test_design_flags_hold_unapproved_scoring_before_search(self):
+    def test_positive_quota_enters_native_sizing(self):
         variables = fixed_variables(10.)
         variables["Nwt"]["var_type"] = "design"
-        with patch("hydesign.sizing_flexible_datacenter._run_phase") as search:
-            with self.assertRaisesRegex(ValueError, "approval"):
-                run_flexible_datacenter(variables=variables, wcr=.8, flexible_share=.3,
-                    delay_hours=23, flexible_target=.99, reliability_target=.999)
-            search.assert_not_called()
+        with TemporaryDirectory() as tmp, patch("hydesign.sizing_flexible_datacenter._run_phase",
+                return_value={"termination_reason": "TIME_LIMIT"}) as search:
+            result = run_flexible_datacenter(variables=variables, wcr=.8, flexible_share=.3,
+                delay_hours=23, flexible_target=.99, reliability_target=.999, hpp_sizing_output_dir=tmp)
+            search.assert_called_once()
+            self.assertEqual(search.call_args.args[0], "search")
+            self.assertEqual(result["configuration"]["flexible_penalty_beta"], .10)
+            self.assertIsNone(result["best"])
+            self.assertEqual(result["final_status"], "NO_VALIDATED_FEASIBLE_SOLUTION_FOUND")
+
+
+class SizingTests(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.cfg = prepare_configuration(CONFIG, dict(variables=fixed_variables(10.), wcr=.8,
+            flexible_share=.3, flexible_target=.999, reliability_target=.999,
+            datacenter_firm_revenue_per_mwh_it=800, flexible_revenue_factor=.5,
+            dispatch_policy="max_to_reliability_target"), fixed_firm_load=False)
+        cls.bounds = sizing_bounds(cls.cfg, cls.cfg["variables"])
+        cls.economics = dict(Revenue_dc=10e6, annualized_cost_hpp=2e6, annualized_cost_dc=3e6,
+            net_annual_value_system=5e6, NPV_system=20e6, CAPEX_PV_system=100e6,
+            NPV_over_PV_CAPEX_system=.2)
+
+    def test_fractional_penalty_and_beta_only_change_score(self):
+        _, _, _, m = dispatch([.75, 1.], delay=0, flexible_revenue_factor=.5)
+        self.assertAlmostEqual(m["flexible_shortfall_hours"], .25)
+        self.assertFalse(m["targets_met"])
+        self.assertEqual(self.bounds["flexible_penalty_beta"], .10)
+        for beta in (0., .1, 1.):
+            s = sizing_objective(self.economics, m, .999, dict(self.bounds, flexible_penalty_beta=beta))
+            self.assertEqual(s["firm_penalty"], 0.)
+            self.assertAlmostEqual(s["flexible_penalty"], .0014945018047955341*beta*.25)
+            self.assertEqual(s["unpenalized_objective"], .2)
+            self.assertAlmostEqual(s["penalized_objective"], .2-s["flexible_penalty"])
+            self.assertFalse(m["targets_met"])
+        for bad in (-1, True, None, np.inf, np.nan, "0.1"):
+            with self.assertRaisesRegex(ValueError, "flexible_penalty_beta"):
+                sizing_bounds(dict(self.cfg, flexible_penalty_beta=bad), self.cfg["variables"])
+
+    def test_all_firm_score_and_rejection_are_identical(self):
+        bounds = sizing_bounds(dict(self.cfg, flexible_share=0., wcr=1.), self.cfg["variables"])
+        for failed in (0, 8, 9, 8760):
+            expected = objective_values(self.economics, failed, .999, bounds)
+            actual = sizing_objective(self.economics, dict(failed_firm_hours=failed,
+                                      flexible_shortfall_hours=0.), .999, bounds)
+            for k in ("penalized_objective", "reliability_penalty", "ego_minimization_target"):
+                self.assertEqual(actual[k], expected[k])
+        self.assertEqual(bounds["rejection_score"], invalid_objective(bounds, .999))
+
+    def test_zero_targets_and_invalid_dispatch(self):
+        _, _, _, m = ems_flexible_datacenter([0], [0], 0, 0, 1, 1, 0, 1, 1,
+            wcr=1., flexible_share=.5, delay_hours=0, reliability_target=0., flexible_target=0.)
+        self.assertTrue(m["targets_met"])
+        self.assertEqual(sizing_objective(self.economics, m, 0., self.bounds)["reliability_penalty"], 0.)
+        b = self.bounds
+        worst = b["effective_penalty_per_excess_hour"]*(8752 + .1*8760*.999)
+        self.assertLess(b["rejection_score"], b["objective_lower_bound"]-worst)
+        adapter = object.__new__(HPPFlexibleDatacenter)
+        adapter.sizing, adapter.bounds, adapter.directory = True, b, None
+        adapter.variables = self.cfg["variables"]
+        score = adapter.evaluate(*([-1.]*12))[0]
+        self.assertEqual(score, b["rejection_score"])
+        self.assertFalse(adapter.record["physical_validation_passed"])
+
+    def test_native_monitor_sees_completed_flexible_evaluations(self):
+        adapter = object.__new__(HPPFlexibleDatacenter)
+        with TemporaryDirectory() as tmp:
+            adapter.directory = Path(tmp)
+            adapter.hourly, adapter.soc_mwh = {"wind_mw": np.zeros(1)}, np.zeros(2)
+            for valid in (True, False):
+                adapter.record = dict(physical_validation_passed=valid, completed_at=1.)
+                adapter._save_evaluation()
+            records = [json.loads(p.read_bytes()) for p in Path(tmp).glob("*_hpp_sizing_base.json")]
+            self.assertEqual(len(records), 2)
+            for record in records:
+                self.assertEqual(record["pid"], getpid())
+                self.assertEqual("dispatch_file" in record, record["physical_validation_passed"])
+
+    def test_time_limit_priority_bands(self):
+        # Incumbent has index 3. The lower bound can certify neither, one or both priorities.
+        for lb, firm, both in ((19., False, False), (20., True, False), (30., True, True)):
+            cert = priority_certificate(dict(stages=[dict(best_bound=lb)], termination="TIME_LIMIT_INCUMBENT",
+                flexible_quota_weight=10., operating_cost_bound_mwh=9., excess_firm_permissions=1,
+                flexible_quota_missed=1))
+            self.assertEqual(cert["minimum_excess_certified"], firm)
+            self.assertEqual(cert["quota_priority_certified"], both)
+
+    def test_recovery_rejects_high_score_below_target_and_failed_replay(self):
+        with TemporaryDirectory() as tmp:
+            directory = Path(tmp)/"evaluations"
+            directory.mkdir()
+            for i, ratio in enumerate((.1, .4, .3, .2)):
+                record = dict(design=[1]*12, metrics=dict(targets_met=i != 1), sizing_score=ratio,
+                    status="BELOW_TARGET" if i == 1 else "FEASIBLE", completed_at=i,
+                    physical_validation_passed=True, economics={RATIO_OBJECTIVE: ratio},
+                    solver_status=dict(termination="TIME_LIMIT_INCUMBENT", optimal=False,
+                        stages=[dict(seconds=2, status_code=107, objective=5, best_bound=1)]))
+                (directory/f"{i}.json").write_text(json.dumps(record))
+            def checked(record, *args):
+                if record["sizing_score"] == .3:
+                    raise ValueError("corrupt dispatch")
+                return dict(record, independently_validated=True)
+            with patch("hydesign.sizing_flexible_datacenter.replay", side_effect=checked):
+                result = recover(directory, self.cfg, self.bounds, True, 0.)
+            self.assertEqual(result["best"]["economics"][RATIO_OBJECTIVE], .2)
+            self.assertEqual(len(result["recovery_errors"]), 1)
+            self.assertEqual(result["time_limited_evaluations"], 4)

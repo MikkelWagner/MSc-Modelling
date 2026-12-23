@@ -182,7 +182,8 @@ def _solve_once(mdl, variables, progress, policy, units, scale, time_limit_secon
     mdl.parameters.mip.tolerances.integrality = 1e-9
     mdl.parameters.mip.tolerances.mipgap = mip_relative_gap
     mdl.parameters.mip.tolerances.absmipgap = mip_absolute_gap * scale
-    mdl.add_progress_listener(progress)
+    if progress is not None:
+        mdl.add_progress_listener(progress)
     sol = mdl.solve(log_output=log_output)
     details = mdl.solve_details
     code = getattr(details, "status_code", None)
@@ -192,7 +193,7 @@ def _solve_once(mdl, variables, progress, policy, units, scale, time_limit_secon
                            f"{getattr(details, 'status', 'no solve details')} (code {code}); "
                            "not proof of target infeasibility")
     indicators = np.asarray(sol.get_values(variables["failed_hour"]))
-    if np.max(np.abs(indicators - np.rint(indicators))) > 1e-5:
+    if np.any(np.abs(indicators - np.rint(indicators)) > 1e-5):
         raise ValueError("Nonintegral failed-hour indicators")
     binary_count = int(np.rint(indicators).sum())
     bound = float(details.best_bound) / scale
@@ -368,9 +369,12 @@ def dispatch_inflexible(
 def ems_cplex_constraints_simple_datacenter(
     mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
     battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
-    facility_load_mw, facility_load_upper_mw, pue, reliability_target,
+    facility_load_mw, facility_load_upper_mw, pue, reliability_target, *, fixed_demand=True,
 ):
-    """Shared hourly constraints for fixed-load dispatch and external sizing.
+    """Shared hourly constraints for fixed and scheduled IT demand.
+
+    With fixed_demand=False the caller supplies the processing and reliability
+    constraints. Pass a zero target here to omit fixed-load failure binaries.
 
     facility_load_mw may be a fixed number or a CPLEX variable supplied by the
     sizing module. This function never creates or chooses plant/load capacities.
@@ -397,6 +401,8 @@ def ems_cplex_constraints_simple_datacenter(
         raise ValueError("Initial SOC must lie within the usable SOC range")
     if not 0 <= reliability_target <= 1:
         raise ValueError("Reliability target must be a fraction in [0, 1]")
+    if not fixed_demand and reliability_target:
+        raise ValueError("Scheduled demand uses its own reliability constraints")
 
     N_t = len(wind)
     renewable = wind + pv
@@ -408,7 +414,7 @@ def ems_cplex_constraints_simple_datacenter(
     )
     P_unserved_IT_t = mdl.continuous_var_list(
         N_t, lb=0, ub=facility_load_upper_mw / pue, name="unserved_it"
-    )
+    ) if fixed_demand else []
     P_charge = mdl.continuous_var_list(
         N_t, lb=0, ub=P_batt_MW / charge_efficiency, name="charge"
     )
@@ -431,9 +437,10 @@ def ems_cplex_constraints_simple_datacenter(
 
     # Hourly power, demand and SOC constraints; dt = 1 hour.
     for t in range(N_t):
-        mdl.add_constraint(
-            P_served_IT_t[t] + P_unserved_IT_t[t] == facility_load_mw / pue
-        )
+        if fixed_demand:
+            mdl.add_constraint(
+                P_served_IT_t[t] + P_unserved_IT_t[t] == facility_load_mw / pue
+            )
         mdl.add_constraint(
             renewable[t] + P_discharge[t]
             == pue * P_served_IT_t[t] + P_charge[t] + P_curtailment_t[t]

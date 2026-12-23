@@ -24,6 +24,14 @@ from hydesign.wind.wind import wpp_comp as wpp
 class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
     """Fixed-load dispatch with native generation/costs and selectable EMS policy."""
 
+    ems_component = ems
+    processed_it_output = "served_firm_it_mw"
+
+    def ems_options(self, sim_pars):
+        return dict(beta=sim_pars.get("ems_beta_max_reliability", .25),
+                    kappa=sim_pars.get("ems_kappa_max_reliability", .10),
+                    mip_relative_gap=sim_pars.get("ems_mip_gap_max_reliability", 1e-4))
+
     def __init__(self, sim_pars_fn, include_lifetime_finance=False, **kwargs):
         hpp_base.__init__(self, sim_pars_fn=sim_pars_fn, **kwargs)
 
@@ -37,6 +45,7 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
         if rate is None or not np.isfinite(rate) or rate < 0:
             raise ValueError("datacenter_firm_revenue_per_mwh_it must be finite and nonnegative")
 
+        ems_options = self.ems_options(sim_pars)
         comps = [
             ("abl", ABL(weather_fn=input_ts_fn, N_time=N_time)),
             ("genericWT", genericWT_surrogate(genWT_fn=sim_pars["genWT_fn"], N_ws=N_ws)),
@@ -55,7 +64,7 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
             ),
             (
                 "ems",
-                ems(
+                self.ems_component(
                     N_time=N_time,
                     ems_type=sim_pars["ems_type"],
                     dispatch_policy=sim_pars.get("dispatch_policy", "maximum_availability"),
@@ -63,11 +72,9 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
                     battery_throughput_penalty_budget_mwh=sim_pars.get("battery_throughput_penalty_budget_mwh", .1),
                     time_limit_seconds=sim_pars["ems_time_limit_seconds"],
                     threads=sim_pars["ems_threads"],
-                    beta=sim_pars.get("ems_beta_max_reliability", .25),
-                    kappa=sim_pars.get("ems_kappa_max_reliability", .10),
                     epsilon_mw=sim_pars["epsilon_mw"],
-                    mip_relative_gap=sim_pars.get("ems_mip_gap_max_reliability", 1e-4),
                     random_seed=sim_pars.get("ems_seed_max_reliability", 0),
+                    **ems_options,
                 ),
             ),
             (
@@ -135,12 +142,13 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
             # into finance. The dispatch remains a single representative year.
             comps.extend([
                 ("served_it_energy", om.ExecComp(
-                    "served_it_energy_mwh = sum(served_firm_it_mw) * time_step_hours",
-                    served_firm_it_mw={"val": np.zeros(N_time), "units": "MW"},
+                    f"served_it_energy_mwh = sum({self.processed_it_output}) * time_step_hours",
+                    **{self.processed_it_output: {"val": np.zeros(N_time), "units": "MW"}},
                     time_step_hours={"val": 1.0, "units": "h"},
                     served_it_energy_mwh={"units": "MW*h"},
                 )),
                 ("finance", finance_simple_datacenter_comp(
+                    flexible_revenue_factor=ems_options.get("flexible_revenue_factor"),
                     **{name: sim_pars[name] for name in FINANCE_PARAMETERS})),
             ])
         prob = self.get_prob(comps)
@@ -303,7 +311,10 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
         self.economics = None
         self.finance = None
         prob.run_model()
+        return self.collect_results(b_P, b_E)
 
+    def collect_results(self, b_P, b_E):
+        prob = self.prob
         self.solver_status = prob.model.ems.ems_model.solver_status
         self.soc_mwh = prob.get_val("b_E_SOC_t").copy()
         facility_load_mw = prob.get_val("facility_load_mw").item()

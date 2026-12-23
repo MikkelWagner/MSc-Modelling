@@ -44,6 +44,16 @@ class FinanceTests(unittest.TestCase):
         np.testing.assert_allclose(out["cashflow_vec"], [-100] + [20] * years)
         self.assertAlmostEqual(out["cumulative_discounted_cashflow_vec"][-1], expected)
 
+    def test_class_revenue_enters_lifetime_cashflows(self):
+        inputs = dict(self.inputs, firm_processed_mwh=12., flexible_processed_mwh=8.,
+                      flexible_revenue_factor=.25)
+        out = self.calculate(inputs=inputs)
+        years = self.config["hpp_economic_lifetime_years"]
+        expected = -100 + sum(14 / 1.07**y for y in range(1, years+1))
+        np.testing.assert_allclose(out["cashflow_vec"], [-100] + [14] * years)
+        self.assertAlmostEqual(out["NPV_system"], expected)
+        self.assertAlmostEqual(out["NPV_over_PV_CAPEX_system"], expected/100)
+
     def test_discounted_lifetime_capex_reuses_actual_investments(self):
         inputs=dict(self.inputs,CAPEX_b=200,CAPEX_dc_it=300)
         out=self.calculate(inputs=inputs)

@@ -168,13 +168,16 @@ def load_run(path, label=None, weather=None):
                 row=row, accepted=accepted, hourly=hourly, soc=soc, times=times, notes=notes)
 
 
-def worst_window(unmet, epsilon, hours=168):
-    """Max failed hours, then EENS; earliest window breaks an exact tie."""
+def worst_window(unmet, epsilon, hours=168, *, by_total=False):
+    """Return a half-open window; select by total loss or by failed hours then EENS."""
     unmet = np.asarray(unmet)
     if len(unmet) < hours:
         raise ValueError(f"Need at least {hours} hourly observations")
-    counts = np.convolve((unmet > epsilon).astype(int), np.ones(hours, dtype=int), "valid")
     energy = np.convolve(unmet, np.ones(hours), "valid")
+    if by_total:
+        start = int(np.argmax(energy))
+        return start, start + hours
+    counts = np.convolve((unmet > epsilon).astype(int), np.ones(hours, dtype=int), "valid")
     eligible = np.flatnonzero(counts == counts.max())
     start = int(eligible[np.argmax(energy[eligible])])
     return start, start + hours

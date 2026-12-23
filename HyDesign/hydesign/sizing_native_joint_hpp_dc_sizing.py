@@ -29,7 +29,7 @@ CONTROL_DEFAULTS = dict(hpp_sizing_cleanup_seconds=10.,
     hpp_sizing_heartbeat_seconds=10., hpp_sizing_prevent_sleep=True)
 
 
-def prepare_configuration(config_path, overrides=None):
+def prepare_configuration(config_path, overrides=None, *, fixed_firm_load=True):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
         IT_NAME, JOINT_DEFAULTS, penalty_parameters, validate_it_variable, selected_objective)
     cfg = read_configuration(config_path)
@@ -67,10 +67,11 @@ def prepare_configuration(config_path, overrides=None):
     import math
     if not math.isfinite(cfg['pue']) or cfg['pue'] < 1:
         raise ValueError('PUE must be finite and >= 1')
-    if not 0 < cfg['reliability_target'] <= 1:
-        raise ValueError('Reliability target must be in (0, 1]')
+    target = cfg['reliability_target']
+    if not 0 <= target <= 1 or (fixed_firm_load and target == 0):
+        raise ValueError('Invalid firm reliability target')
     minimum_it = it['limits'][0] if it['var_type']=='design' else it['value']
-    if minimum_it*cfg['pue'] <= cfg['epsilon_mw']:
+    if fixed_firm_load and minimum_it*cfg['pue'] <= cfg['epsilon_mw']:
         raise ValueError('Minimum facility demand must exceed the failed-hour tolerance')
     for key in ('hpp_sizing_time_limit_seconds','hpp_sizing_cleanup_seconds',
                 'hpp_sizing_recovery_time_limit_seconds','hpp_sizing_reporting_time_limit_seconds',
@@ -275,7 +276,7 @@ def independently_validate(records,inputs,variables,run_dir):
     return best,errors,time.monotonic()-start
 
 
-def _worker(request):
+def _worker(request, model_class=None):
     cfg=request['configuration']
     if cfg.get('ego_update_ei_incumbent',False):
         from hydesign.Parallel_EGO_ei import EfficientGlobalOptimizationDriver
@@ -284,6 +285,8 @@ def _worker(request):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
         hpp_model_simple_datacenter_joint_hpp_dc_sizing as Model, VARIABLE_NAMES,OBJECTIVES,selected_objective,write_json_atomic)
     directory=Path(request['run_directory']); cfg=request['configuration']
+    if model_class is not None:
+        Model = model_class
     inputs=dict(request['physical_inputs'],variables=cfg['variables'],num_batteries=1,
                 baseline_log_dir=str(directory/'evaluations'))
     try:
@@ -326,13 +329,13 @@ def _recover_worker(request):
     write_json_atomic(path,result)
 
 
-def _run_phase(phase,request,cfg,directory):
+def _run_phase(phase,request,cfg,directory,module=MODULE):
     from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import write_json_atomic
     token=uuid4().hex[:8]; path=directory/f'{phase}_{token}.json'; gate=directory/f'{phase}_{token}.flag'
     write_json_atomic(path,request)
     limit=cfg[{'search':'hpp_sizing_time_limit_seconds','recover':'hpp_sizing_recovery_time_limit_seconds',
                'report':'hpp_sizing_reporting_time_limit_seconds'}[phase]]
-    outcome=run_contained([sys.executable,'-B','-u','-m',MODULE,'--'+phase,str(path),str(gate)],
+    outcome=run_contained([sys.executable,'-B','-u','-m',module,'--'+phase,str(path),str(gate)],
         directory,limit,gate,phase=phase,cleanup_seconds=cfg['hpp_sizing_cleanup_seconds'],
         heartbeat_seconds=cfg['hpp_sizing_heartbeat_seconds'],prevent_sleep=cfg['hpp_sizing_prevent_sleep'])
     write_json_atomic(directory/f'{phase}_status.json',outcome)

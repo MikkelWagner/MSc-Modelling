@@ -8,6 +8,7 @@ years y+1 onward. No purchase occurs at the terminal project boundary.
 
 from hydesign.thesis_paths import results_path, resolve_result_path
 from copy import deepcopy
+from functools import partial
 import hashlib
 import json
 from pathlib import Path
@@ -174,12 +175,22 @@ class finance_simple_datacenter:
 
     def compute(self, CAPEX_w, CAPEX_s, CAPEX_b, CAPEX_sh, CAPEX_dc_facility,
                 CAPEX_dc_it, OPEX_w, OPEX_s, OPEX_b, OPEX_sh, OPEX_dc,
-                served_it_energy_mwh, datacenter_firm_revenue_per_mwh_it):
+                served_it_energy_mwh, datacenter_firm_revenue_per_mwh_it, *,
+                firm_processed_mwh=None, flexible_processed_mwh=None, flexible_revenue_factor=1.):
         capex = dict(zip(ASSETS, [_number(v, name) for name, v in zip(CAPEX_INPUTS, (
             CAPEX_w, CAPEX_s, CAPEX_b, CAPEX_sh, CAPEX_dc_facility, CAPEX_dc_it))]))
         opex = sum(_number(v, name) for name, v in zip(OPEX_INPUTS, (OPEX_w, OPEX_s, OPEX_b, OPEX_sh, OPEX_dc)))
-        revenue = (_number(served_it_energy_mwh, "served_it_energy_mwh")
-                   * _number(datacenter_firm_revenue_per_mwh_it, "datacenter_firm_revenue_per_mwh_it"))
+        served = _number(served_it_energy_mwh, "served_it_energy_mwh")
+        rate = _number(datacenter_firm_revenue_per_mwh_it, "datacenter_firm_revenue_per_mwh_it")
+        if firm_processed_mwh is None and flexible_processed_mwh is None:
+            revenue = served * rate
+        else:
+            firm = _number(firm_processed_mwh, "firm_processed_mwh")
+            flexible = _number(flexible_processed_mwh, "flexible_processed_mwh")
+            factor = _number(flexible_revenue_factor, "flexible_revenue_factor")
+            if factor > 1 or not np.isclose(firm+flexible, served, rtol=1e-10, atol=1e-7):
+                raise ValueError("Invalid flexible revenue factor or inconsistent class processing totals")
+            revenue = firm * rate + flexible * (factor * rate)
         total_capex = sum(capex.values())
         horizon = self.project_life_y
         investment, replacements = {}, {}
@@ -246,14 +257,19 @@ class finance_simple_datacenter:
 
 
 class finance_simple_datacenter_comp(ComponentWrapper):
-    def __init__(self, **insta_inp):
+    def __init__(self, flexible_revenue_factor=None, **insta_inp):
         model = finance_simple_datacenter(**insta_inp)
+        compute = model.compute
+        inputs = [(name, {"val": 0.0, **({"units": "MW*h"} if name == "served_it_energy_mwh" else {})})
+                  for name in INPUT_NAMES]
+        if flexible_revenue_factor is not None:
+            inputs.extend((name, {"units": "MW*h"}) for name in ("firm_processed_mwh", "flexible_processed_mwh"))
+            compute = partial(compute, flexible_revenue_factor=flexible_revenue_factor)
         super().__init__(
-            inputs=[(name, {"val": 0.0, **({"units": "MW*h"} if name == "served_it_energy_mwh" else {})})
-                    for name in INPUT_NAMES],
+            inputs=inputs,
             outputs=[(name, {}) for name in SCALAR_OUTPUTS]
                     + [(name, {"shape": [model.project_life_y + 1]}) for name in VECTOR_OUTPUTS],
-            function=model.compute,
+            function=compute,
             partial_options=[{"dependent": False, "val": 0}],
         )
 

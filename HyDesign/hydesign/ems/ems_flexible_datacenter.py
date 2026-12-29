@@ -8,6 +8,7 @@ from hydesign.ems.ems_simple_datacenter_max_reliability import (
     _solve_once, dispatch_inflexible, ems_cplex_constraints_simple_datacenter, validate_policy,
 )
 from hydesign.metrics_flexible_datacenter import validate_workload
+from hydesign.metrics_simple_datacenter import add_dc_hourly, validate_dc_options
 from hydesign.openmdao_wrapper import ComponentWrapper
 
 
@@ -67,11 +68,11 @@ def priority_certificate(status):
 
 
 def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_soc,
-                            capacity, pue, *, wcr, flexible_share, delay_hours,
+                            capacity, pue, *, wcr=1., flexible_share, delay_hours,
                             reliability_target, flexible_target, epsilon_mw=.001,
                             battery_throughput_penalty_budget_mwh=.1,
                             backlog_penalty_budget_mwh=0.,
-                            flexible_revenue_factor=1.,
+                            flexible_revenue_factor=1., active_power_factor=1., epsilon_work=None,
                             time_limit_seconds=30, threads=1, random_seed=0):
     """Return dispatch, T+1 SOC states, CPLEX evidence and reconstructed metrics.
 
@@ -82,6 +83,7 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
     budget = battery_throughput_penalty_budget_mwh
     policy = "max_to_reliability_target"
     validate_policy(policy, reliability_target, budget)
+    validate_dc_options(wcr, active_power_factor, epsilon_work)
     validate_workload_options(wcr, flexible_share, delay_hours, flexible_target, flexible_revenue_factor)
     if (isinstance(backlog_penalty_budget_mwh, (bool, np.bool_))
             or not np.isfinite(backlog_penalty_budget_mwh) or backlog_penalty_budget_mwh < 0):
@@ -99,7 +101,8 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
     backlog_rate = backlog_penalty_budget_mwh/backlog_bound if backlog_bound > 0 else 0.
     if not flex.any() and wcr <= 1:
         served, curtailed, _, soc, charge, discharge, immediate, _, _, status = dispatch_inflexible(
-            wind, pv, power, energy, depth, efficiency, initial_soc, capacity*wcr*pue, pue,
+            wind, pv, power, energy, depth, efficiency, initial_soc, capacity*pue, pue,
+            wcr=wcr, active_power_factor=active_power_factor, epsilon_work=epsilon_work,
             dispatch_policy=policy, reliability_target=reliability_target, epsilon_mw=epsilon_mw,
             battery_throughput_penalty_budget_mwh=budget, time_limit_seconds=time_limit_seconds,
             threads=threads, random_seed=random_seed)
@@ -113,7 +116,7 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
         with Model(name="ems_flexible_datacenter") as mdl:
             v = ems_cplex_constraints_simple_datacenter(
                 mdl, wind, pv, power, energy, depth, efficiency, initial_soc,
-                capacity*pue, capacity*pue, pue, 0., fixed_demand=False)
+                capacity*pue, capacity*pue, pue, 0., fixed_demand=False, active_power_factor=active_power_factor)
             loss, service, queue = add_queue(mdl, flex, delay_hours, capacity)
             firm_service = mdl.continuous_var_list(n, ub=firm.tolist(), name="firm_processed")
             failed = mdl.binary_var_list(n, name="failed_firm_hour") if firm.any() else []
@@ -144,7 +147,7 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
                 raise ValueError("Objective weights lose their one-MWh separation")
             if failed:
                 start = mdl.new_solution()
-                direct_failures = firm > np.minimum(capacity, (wind + pv)/pue)
+                direct_failures = firm > np.minimum(capacity, (wind + pv)/(pue*active_power_factor))
                 for indicator, value in zip(failed, direct_failures):
                     start.add_var_value(indicator, int(value))
                 start.add_var_value(missed, int(quota > 0))
@@ -156,7 +159,7 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
                                       time_limit_seconds, threads, False, 0., 1e-6, random_seed)
             def values(xs):
                 return np.asarray(sol.get_values(xs))
-            served = pue*values(v["P_served_IT_t"])
+            served = pue*active_power_factor*values(v["P_served_IT_t"])
             soc, curtailed = values(v["E_SOC_t"]), values(v["P_curtailment_t"])
             charge, discharge = values(v["P_charge"]), values(v["P_discharge"])
             immediate, lost, shifted, backlog = map(values, (firm_service, loss, service, queue))
@@ -189,7 +192,10 @@ def ems_flexible_datacenter(wind, pv, power, energy, depth, efficiency, initial_
                   discharge_mw=discharge, firm_arrivals=firm, flexible_arrivals=flex,
                   firm_processed=immediate, flexible_processed=shifted, firm_lost=firm-immediate,
                   flexible_lost=lost, backlog=backlog)
+    add_dc_hourly(hourly, capacity, firm+flex, immediate+shifted, firm-immediate+lost, active_power_factor)
+    status.update(wcr=wcr, active_power_factor=active_power_factor, epsilon_work=epsilon_work)
     metrics = validate_workload(hourly, soc, status, capacity=capacity, wcr=wcr,
+        active_power_factor=active_power_factor, epsilon_work=epsilon_work,
         flexible_share=flexible_share, delay_hours=delay_hours, reliability_target=reliability_target,
         flexible_target=flexible_target, epsilon_mw=epsilon_mw, pue=pue, power=power, energy=energy,
         depth=depth, efficiency=efficiency, initial_soc=initial_soc)

@@ -98,7 +98,15 @@ def load_run(path, label=None, weather=None):
                    battery_MWh=d[9]*d[10], battery_duration_h=d[10],
                    facility_MW=econ.get("facility_load_mw", cfg.get("facility_load_mw", np.nan)),
                    it_MW=econ.get("it_capacity_mw", d[11] if len(d) > 11 else np.nan))
-    demand = row.get("facility_MW", np.nan)
+    # Only new runs distinguish installed facility capacity from reference demand.
+    row.update(nominal_facility_MW=econ.get("nominal_facility_capacity_mw", row.get("facility_MW")),
+               facility_MW=econ.get("reference_facility_demand_mw", row.get("facility_MW", np.nan)))
+    for key in ("wcr", "active_power_factor", "max_facility_power_mw", "incoming_workload_mwh",
+                "completed_workload_mwh", "lost_workload_mwh", "it_electricity_mwh",
+                "served_facility_energy_mwh", "processing_utilisation"):
+        if key in econ:
+            row[key] = econ[key]
+    demand = row["facility_MW"]
     if demand > 0:
         row.update(renewable_MW=row["wind_MW"]+row["pv_MW"],
                    overplanting=(row["wind_MW"]+row["pv_MW"])/demand,
@@ -132,8 +140,10 @@ def load_run(path, label=None, weather=None):
             else:
                 h = {k: hourly[k].to_numpy() for k in hourly}
                 residuals = validate_dispatch(h, soc, best.get("solver_status", {}), row["battery_MW"],
-                                  row["battery_MWh"], **{k: settings[k] for k in required})
-                calculated = firm_load_metrics(h["unserved_facility_mw"], epsilon_mw=metrics["epsilon_mw"])
+                                  row["battery_MWh"], active_power_factor=settings.get("active_power_factor", 1.),
+                                  **{k: settings[k] for k in required})
+                calculated = firm_load_metrics(h["unserved_facility_mw"], epsilon_mw=metrics["epsilon_mw"],
+                    unserved_work=h["unserved_firm_it_mw"], epsilon_work=settings.get("epsilon_work"))
                 for k in ("LOLH", "EENS", "firm_reliability"):
                     np.testing.assert_allclose(calculated[k], metrics[k], rtol=1e-8, atol=1e-6)
                 np.testing.assert_allclose(h["facility_load_mw"], demand, atol=1e-6)
@@ -161,7 +171,7 @@ def load_run(path, label=None, weather=None):
             raise ValueError("Weather timestamps must match the saved hourly horizon")
     if hourly is not None and times is None:
         notes.append("Using simulation hours; supply --weather for verified calendar timestamps.")
-    notes.append("Nominal battery energy / facility demand is a sizing ratio, not usable AC autonomy; it excludes DoD and conversion losses.")
+    notes.append("Nominal battery energy / reference facility demand is a sizing ratio, not usable AC autonomy; it excludes DoD and conversion losses.")
     if "b_E" not in history and {"b_P", "b_E_h"} <= set(history):
         history["b_E"] = numeric(history, "b_P") * numeric(history, "b_E_h")
     return dict(path=path, result=result, history=history, best=best, settings=settings,

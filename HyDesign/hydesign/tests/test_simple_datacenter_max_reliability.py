@@ -32,6 +32,30 @@ class MaximumReliabilityTests(unittest.TestCase):
         self.assertLessEqual(result[-1]["secondary_objective"], .5 + 1e-7)
         return result
 
+    def test_computational_capacity_and_active_power_are_independent(self):
+        for a in (1., .7):
+            # No headroom above nominal IT even with surplus generation.
+            for rho in (.8, 1., 1.5):
+                result = self.run_case([20., 0.], facility_load_mw=2., pue=2.,
+                                       wcr=rho, active_power_factor=a)
+                np.testing.assert_allclose(result[6], [min(rho, 1.), 0.])
+                np.testing.assert_allclose(result[7], [max(0., rho-1), rho])
+                np.testing.assert_allclose(result[0], [2*a*min(rho, 1.), 0.])
+                self.assertEqual(result[-1]["binary_failed_hours"], 1+int(rho > 1.))
+
+    def test_computational_contract_and_legacy_physical_tolerance(self):
+        eps = .001/1.15
+        lost = np.array([eps, np.nextafter(eps, np.inf)])
+        for pue, a in [(1.15, 1.), (1., .7), (2., .9)]:
+            physical = pue*a*lost
+            metrics = firm_load_metrics(physical, unserved_work=lost, epsilon_work=eps)
+            self.assertEqual(metrics["LOLH"], 1)
+            self.assertAlmostEqual(metrics["EENS"], physical.sum())
+        self.assertEqual(firm_load_metrics(.7*lost)["LOLH"], 0)
+        for a in (0., -1., 1.01, np.nan, True):
+            with self.assertRaises(ValueError):
+                self.run_case([1], active_power_factor=a)
+
     def test_zero_generation(self):
         r = self.run_case([0, 0, 0])
         self.assertEqual(r[-1]["metrics"]["LOLH"], 3)
@@ -169,6 +193,16 @@ class TargetPolicyTests(unittest.TestCase):
         args.update(overrides)
         return dispatch_inflexible(**args)
 
+    def test_target_uses_work_units_and_physical_eens(self):
+        result = self.run_target([8.96, 0.], .5, facility_load_mw=16., pue=1.15,
+                                 wcr=.8, active_power_factor=.7, epsilon_work=.001/1.15,
+                                 P_batt_MW=0, E_batt_MWh=0)
+        status = result[-1]
+        self.assertAlmostEqual(status["metrics"]["EENS"], 8.96)
+        self.assertAlmostEqual(status["max_unserved_it_mwh"], 2*16*.8/1.15)
+        self.assertAlmostEqual(status["stages"][0]["objective"], 16*.8/1.15)
+        self.assertTrue(status["reported_target_met"])
+
     def test_explicit_and_default_baseline_use_identical_dispatch(self):
         args = ([.6, .6, 1], [0, 0, 0], 1, 2, 1, np.sqrt(.86), .5, 1, 1)
         default = ems_simple_datacenter_max_reliability(3).compute(*args)
@@ -214,8 +248,8 @@ class TargetPolicyTests(unittest.TestCase):
         # Pin one permissible binary at 1 on an otherwise fully served hour.
         from hydesign.ems import ems_simple_datacenter_max_reliability as module
         original = module.ems_cplex_constraints_simple_datacenter_max_reliability
-        def fixed_permission(*args):
-            v = original(*args)
+        def fixed_permission(*args, **kwargs):
+            v = original(*args, **kwargs)
             v["failed_hour"][0].lb = 1
             return v
         with patch.object(module, original.__name__, fixed_permission):

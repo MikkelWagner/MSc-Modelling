@@ -44,6 +44,10 @@ def prepare_configuration(config_path, overrides=None, *, fixed_firm_load=True):
     cfg.setdefault('battery_throughput_penalty_budget_mwh', .1)
     validate_policy(cfg['dispatch_policy'], cfg['reliability_target'], cfg['battery_throughput_penalty_budget_mwh'])
     cfg.setdefault('pue', 1.15)
+    from hydesign.metrics_simple_datacenter import validate_dc_options
+    cfg.setdefault('wcr', 1.)
+    cfg.setdefault('active_power_factor', 1.)
+    validate_dc_options(cfg['wcr'], cfg['active_power_factor'], cfg.get('epsilon_work'))
     variables = deepcopy(cfg['variables'])
     it = variables.pop(IT_NAME, dict(var_type='design', types='float',
         value=16/cfg['pue'], limits=[1/cfg['pue'],50/cfg['pue']]))
@@ -71,8 +75,12 @@ def prepare_configuration(config_path, overrides=None, *, fixed_firm_load=True):
     if not 0 <= target <= 1 or (fixed_firm_load and target == 0):
         raise ValueError('Invalid firm reliability target')
     minimum_it = it['limits'][0] if it['var_type']=='design' else it['value']
-    if fixed_firm_load and minimum_it*cfg['pue'] <= cfg['epsilon_mw']:
-        raise ValueError('Minimum facility demand must exceed the failed-hour tolerance')
+    minimum_work = minimum_it * cfg['wcr']
+    threshold = cfg.get('epsilon_work')
+    if threshold is None:
+        threshold = cfg['epsilon_mw'] / (cfg['pue']*cfg['active_power_factor'])
+    if fixed_firm_load and minimum_work <= threshold:
+        raise ValueError('Minimum firm workload must exceed the failed-hour tolerance')
     for key in ('hpp_sizing_time_limit_seconds','hpp_sizing_cleanup_seconds',
                 'hpp_sizing_recovery_time_limit_seconds','hpp_sizing_reporting_time_limit_seconds',
                 'hpp_sizing_heartbeat_seconds'):
@@ -112,6 +120,9 @@ def write_evaluation_history(records,path,started_at):
             solar_MW=d[5],b_P=d[9],b_E_h=d[10],b_E=d[9]*d[10],it_capacity_mw=d[11],
             reliability=m.get('firm_reliability'),failed_hours=m.get('LOLH'),EENS=m.get('EENS'))
         row.update(e)
+        solver = r.get('solver_status') or {}
+        row.update(solver_termination=solver.get('termination'),
+                   cplex_seconds=(solver.get('stages') or [{}])[0].get('seconds'))
         for key in SCALAR_OUTPUTS: row.setdefault(key,None)
         row['joint_penalty_scaling']=r.get('joint_penalty_scaling','economic_bound')
         for k in ('joint_penalty_gamma','reference_revenue_eur_per_year','penalty_scale_eur_per_year',
@@ -188,13 +199,16 @@ def independently_validate(records,inputs,variables,run_dir):
             for key,value in checks['metrics'].items(): equal(r['metrics'][key],value)
             equal(economics['facility_load_mw'],cfg['facility_load_mw'])
             equal(economics['it_capacity_mw'],d[-1])
+            from hydesign.metrics_simple_datacenter import check_dc_accounting
+            check_dc_accounting(cfg, d, hourly, economics)
             dc_names=('CAPEX_dc_facility','CAPEX_dc_it','CAPEX_dc_total','OPEX_dc',
                     'annualized_CAPEX_dc_facility','annualized_CAPEX_dc_it','annualized_CAPEX_dc_total',
                     'annualized_cost_dc')
             if 'CAPEX_system' in economics:
                 from hydesign.finance.finance_simple_datacenter import reconstruct_costs
                 costs=reconstruct_costs(cfg,d,hourly['wind_mw'])
-                equal(economics['annualized_cost_hpp'],costs['annualized_cost_hpp'])
+                for key in costs.keys() & economics.keys():
+                    equal(economics[key], costs[key])
                 dc=[costs[k] for k in dc_names]
             else:
                 equal(economics['annualized_cost_hpp'],annual_cost_from_dispatch(cfg,d[:-1],hourly['wind_mw']))
@@ -272,6 +286,10 @@ def independently_validate(records,inputs,variables,run_dir):
         pd.DataFrame({k:archive[k] for k in archive.files if k!='soc_mwh'}).to_csv(
             Path(run_dir)/'hourly_joint_hpp_dc_sizing.csv',index=False)
         np.save(Path(run_dir)/'soc_joint_hpp_dc_sizing.npy',archive['soc_mwh'])
+    pd.DataFrame([{**best['economics'], **best['metrics'], **best['scoring'],
+                   'solver_termination': best['solver_status'].get('termination'),
+                   'cplex_seconds': (best['solver_status'].get('stages') or [{}])[0].get('seconds')}]
+                 ).to_csv(Path(run_dir)/'annual_summary.csv', index=False)
     save_financial_tables(best,run_dir)
     return best,errors,time.monotonic()-start
 
@@ -545,7 +563,7 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind, re
                 for key in ('Revenue_dc','annualized_cost_hpp','annualized_cost_dc',
                             'net_annual_value_system','served_it_energy_mwh','served_facility_energy_mwh'):
                     row[key]=e.get(key)
-                row.update({key:e.get(key) for key in SCALAR_OUTPUTS})
+                row.update({key:e.get(key) for key in (*SCALAR_OUTPUTS, *DC_REPORT_FIELDS)})
                 row['objective']=best.get('objective','net_annual_value_system')
                 row['objective_units']=best.get('objective_units','EUR/year')
                 for key in ('reliability_penalty_eur_per_year','penalized_annual_value',
@@ -590,11 +608,16 @@ def _run_joint_scenarios(config_path, overrides, scenario_values, batch_kind, re
     return batch,pd.DataFrame(rows)
 
 
+DC_REPORT_FIELDS = (
+    'nominal_facility_capacity_mw', 'reference_facility_demand_mw', 'max_facility_power_mw',
+    'wcr', 'active_power_factor', 'epsilon_work', 'incoming_workload_mwh', 'completed_workload_mwh',
+    'lost_workload_mwh', 'processing_utilisation', 'it_electricity_mwh', 'overplanting', 'storage_per_demand_h',
+)
 IT_LCOE_FIELDS = (
     'LCOE_delivered_EUR_per_MWh', 'HPP_lifetime_cost_PV_EUR', 'delivered_energy_PV_MWh',
     'CAPEX_hpp_EUR', 'CAPEX_dc_EUR', 'lcoe_status', 'lcoe_method',
 )
-IT_SUMMARY_FIELDS = IT_LCOE_FIELDS + (
+IT_SUMMARY_FIELDS = IT_LCOE_FIELDS + DC_REPORT_FIELDS + (
     'requested_it_capacity_mw', 'it_capacity_mw', 'facility_load_mw',
     'Nwt', 'wind_MW', 'PV_MW_AC', 'battery_MW', 'battery_MWh', 'battery_duration_h',
     'firm_reliability_percent', 'LOLH', 'EENS', 'served_facility_energy_mwh',
@@ -630,13 +653,13 @@ def _it_summary_values(result, directory, requested_it):
     np.testing.assert_allclose(d[11], requested_it, rtol=0, atol=1e-9)
     np.testing.assert_allclose(e['facility_load_mw'], requested_it*cfg['pue'], rtol=1e-10)
     energy = float(e['served_facility_energy_mwh'])
-    np.testing.assert_allclose(energy, e['served_it_energy_mwh']*cfg['pue'], rtol=1e-9, atol=1e-6)
+    np.testing.assert_allclose(energy, e['served_it_energy_mwh']*cfg['pue']*cfg.get('active_power_factor', 1.), rtol=1e-9, atol=1e-6)
     row.update(validation_status='VALIDATED_FEASIBLE',physical_validation_passed=True,
         it_capacity_mw=d[11],facility_load_mw=e['facility_load_mw'],Nwt=d[3],wind_MW=d[2]*d[3],
         PV_MW_AC=d[5],battery_MW=d[9],battery_duration_h=d[10],battery_MWh=d[9]*d[10],
         firm_reliability_percent=100*m['firm_reliability'],LOLH=m['LOLH'],EENS=m['EENS'],
         served_facility_energy_mwh=energy)
-    row.update({k:e.get(k) for k in SCALAR_OUTPUTS})
+    row.update({k:e.get(k) for k in (*SCALAR_OUTPUTS, *DC_REPORT_FIELDS)})
     for k in ('CAPEX_system','NPV_system','CAPEX_PV_system'):
         row[k+'_MEUR'] = e[k]/1e6 if e.get(k) is not None else None
     hourly_path = directory/'hourly_joint_hpp_dc_sizing.csv'
@@ -885,7 +908,7 @@ def load_joint_hpp_dc_sizing(run_dir,save_figures=False):
             feasible=valid[valid.status=='FEASIBLE']
             axes[0].plot(feasible.elapsed_seconds,feasible.net_annual_value_system.cummax()/1e6,
                          color='black',label='Best feasible value')
-            axes[0].set_xlabel('Elapsed search time [s]'); axes[1].set_xlabel('Installed IT capacity [MW IT]')
+            axes[0].set_xlabel('Elapsed search time [s]'); axes[1].set_xlabel('Installed IT capacity [MW IT-eq.]')
             for ax in axes:
                 ax.set_ylabel('Annual system value [million EUR/year]'); ax.legend(); ax.grid(alpha=.2)
             fig.savefig(report/'joint_hpp_dc_sizing.png',dpi=180); fig.savefig(report/'joint_hpp_dc_sizing.pdf')
@@ -918,8 +941,8 @@ def load_joint_hpp_dc_sizing(run_dir,save_figures=False):
                     plt.close(fig)
             d=best['design']
             fig,axes=plt.subplots(1,2,figsize=(10,4),layout='constrained')
-            axes[0].bar(['Wind','PV AC','Battery','IT','Facility'],[d[2]*d[3],d[5],d[9],d[-1],best['economics']['facility_load_mw']])
-            axes[0].set_ylabel('Installed capacity [MW]')
+            axes[0].bar(['Wind','PV AC','Battery','IT eq.','Facility'],[d[2]*d[3],d[5],d[9],d[-1],best['economics']['facility_load_mw']])
+            axes[0].set_ylabel('Nominal installed capacity [MW]')
             axes[1].bar(['Battery energy'],[d[9]*d[10]]); axes[1].set_ylabel('Storage [MWh]')
             fig.savefig(report/'capacity_distribution.png',dpi=180)
             fig.savefig(report/'capacity_distribution.pdf'); plt.close(fig)

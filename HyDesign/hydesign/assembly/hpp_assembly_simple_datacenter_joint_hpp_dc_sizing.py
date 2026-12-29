@@ -411,7 +411,7 @@ class hpp_model_simple_datacenter_joint_hpp_dc_sizing(PhysicalModel):
             self.outputs = np.zeros(len(self.list_out_vars)); self.outputs[-1] = self.rejection_score
         self.inputs = design
         assessment = reliability_assessment(self.final_checks,self.solver_status,
-                                           self.sim_pars['epsilon_mw'],self.solve_observations)
+                                           self.sim_pars.get('epsilon_work', self.sim_pars['epsilon_mw']),self.solve_observations)
         status, economics = self.solver_status or {}, self.economics or {}
         saved_economics = None if self.economics is None else {
             key: (float(value) if np.isfinite(value) else None)

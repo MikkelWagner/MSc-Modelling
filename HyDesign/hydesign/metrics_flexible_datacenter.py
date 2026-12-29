@@ -1,12 +1,12 @@
 """Reconstruct processing, deadline feasibility and class service from hourly dispatch."""
 import numpy as np
 
-from hydesign.metrics_simple_datacenter import validate_dispatch
+from hydesign.metrics_simple_datacenter import validate_dispatch, check_dc_hourly
 
 
 def validate_workload(hourly, soc, status, *, capacity, wcr, flexible_share, delay_hours,
                       reliability_target, flexible_target, epsilon_mw, pue,
-                      power, energy, depth, efficiency, initial_soc):
+                      power, energy, depth, efficiency, initial_soc, active_power_factor=1., epsilon_work=None):
     n = len(hourly["wind_mw"])
     atol = 1e-5
     def series(name):
@@ -43,14 +43,17 @@ def validate_workload(hourly, soc, status, *, capacity, wcr, flexible_share, del
 
     # The electrical load presented to the off-grid bus is scheduled processing.
     # Work lost at admission is accounted above and consumes no bus power.
+    check_dc_hourly(hourly, capacity, firm+flex, processed, firm_loss+lost, active_power_factor)
     zero = np.zeros(n)
     physical = dict(hourly, firm_demand_it_mw=processed, served_firm_it_mw=processed,
-                    unserved_firm_it_mw=zero, facility_load_mw=processed*pue,
+                    unserved_firm_it_mw=zero, facility_load_mw=processed*pue*active_power_factor,
                     unserved_facility_mw=zero)
     residuals = validate_dispatch(physical, soc, status, power, energy, depth,
-                                  efficiency, initial_soc, pue, atol)
+                                  efficiency, initial_soc, pue, atol, active_power_factor=active_power_factor)
     active = firm > 0
-    failed = int(np.count_nonzero(active & (pue*firm_loss > epsilon_mw)))
+    failures = (firm_loss > epsilon_work if epsilon_work is not None
+                else pue*active_power_factor*firm_loss > epsilon_mw)
+    failed = int(np.count_nonzero(active & failures))
     n_firm = int(active.sum())
     allowed = int(np.floor((1-reliability_target)*n_firm + 1e-9))
     flexible_volume = float(flex.sum())

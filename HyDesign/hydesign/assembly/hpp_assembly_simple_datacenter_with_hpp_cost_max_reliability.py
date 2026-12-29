@@ -9,7 +9,7 @@ from hydesign.costs.cost_simple_hpp_with_hpp_cost import (
     HPP_COST_NAMES, hpp_cost_annualized_comp, BATTERY_REPLACEMENT_COST_NAMES,
 )
 from hydesign.ems.ems_simple_datacenter_max_reliability import ems_simple_datacenter_comp_max_reliability as ems
-from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
+from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch, add_dc_hourly, dc_accounting
 from hydesign.finance.finance_simple_datacenter import (
     FINANCE_PARAMETERS, SCALAR_OUTPUTS, VECTOR_OUTPUTS, finance_simple_datacenter_comp,
 )
@@ -73,6 +73,9 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
                     time_limit_seconds=sim_pars["ems_time_limit_seconds"],
                     threads=sim_pars["ems_threads"],
                     epsilon_mw=sim_pars["epsilon_mw"],
+                    wcr=sim_pars.get("wcr", 1.),
+                    active_power_factor=sim_pars.get("active_power_factor", 1.),
+                    epsilon_work=sim_pars.get("epsilon_work"),
                     random_seed=sim_pars.get("ems_seed_max_reliability", 0),
                     **ems_options,
                 ),
@@ -296,7 +299,7 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
         prob.set_val("solar_MW", solar_MW)
         prob.set_val("b_P", b_P)
         prob.set_val("b_E", b_E)
-        # Installed capacity is requested facility load / PUE, not average supply.
+        # The promoted facility_load_mw input is nominal, including for shared BOS.
         prob.set_val(
             "it_capacity_mw",
             prob.get_val("facility_load_mw").item() / prob.get_val("pue").item(),
@@ -319,12 +322,16 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
         self.soc_mwh = prob.get_val("b_E_SOC_t").copy()
         facility_load_mw = prob.get_val("facility_load_mw").item()
         pue = prob.get_val("pue").item()
+        capacity = facility_load_mw / pue
+        a = self.sim_pars.get("active_power_factor", 1.)
+        arrivals = capacity * self.sim_pars.get("wcr", 1.)
+        eps = self.sim_pars.get("epsilon_work")
         self.hourly = {
             "wind_mw": prob.get_val("wind_t").copy(),
             "pv_mw": prob.get_val("solar_t").copy(),
             "renewable_available_mw": prob.get_val("wind_t") + prob.get_val("solar_t"),
-            "facility_load_mw": np.full(self.N_time, facility_load_mw),
-            "firm_demand_it_mw": np.full(self.N_time, facility_load_mw / pue),
+            "facility_load_mw": np.full(self.N_time, pue*a*arrivals),
+            "firm_demand_it_mw": np.full(self.N_time, arrivals),
             "served_facility_mw": prob.get_val("hpp_t").copy(),
             "unserved_facility_mw": prob.get_val("unserved_facility_mw").copy(),
             "served_firm_it_mw": prob.get_val("served_firm_it_mw").copy(),
@@ -333,14 +340,17 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
             "discharge_mw": prob.get_val("discharge_mw").copy(),
             "curtailment_mw": prob.get_val("hpp_curt_t").copy(),
         }
+        add_dc_hourly(self.hourly, capacity, self.hourly["firm_demand_it_mw"],
+                      self.hourly["served_firm_it_mw"], self.hourly["unserved_firm_it_mw"], a)
         self.validation = validate_dispatch(
             self.hourly, self.soc_mwh, self.solver_status, b_P, b_E,
             prob.get_val("battery_depth_of_discharge").item(),
             prob.get_val("battery_charge_efficiency").item(),
-            prob.get_val("battery_initial_soc").item(), pue,
+            prob.get_val("battery_initial_soc").item(), pue, active_power_factor=a,
         )
         self.metrics = firm_load_metrics(
-            self.hourly["unserved_facility_mw"], epsilon_mw=self.sim_pars["epsilon_mw"]
+            self.hourly["unserved_facility_mw"], unserved_work=self.hourly["unserved_firm_it_mw"],
+            epsilon_work=eps, epsilon_mw=self.sim_pars["epsilon_mw"] if eps is None else pue*a*eps
         )
         self.metrics["delivered_energy_mwh"] = float(self.hourly["served_facility_mw"].sum())
         self.metrics["curtailment_mwh"] = float(self.hourly["curtailment_mw"].sum())
@@ -368,6 +378,10 @@ class hpp_model_simple_datacenter_with_hpp_cost_max_reliability(hpp_base):
             "Revenue_dc": Revenue_dc,
             "net_annual_value": Revenue_dc - self.economics["annualized_cost_dc"],
         })
+        self.economics.update(dc_accounting(self.sim_pars, capacity, self.hourly,
+                                            self.inputs[2]*self.inputs[3], self.inputs[5], b_E))
+        self.economics["forgone_revenue"] = (self.economics["lost_workload_mwh"]
+                                              * self.datacenter_firm_revenue_per_mwh_it)
         self.economics["net_annual_value_dc_only"] = self.economics["net_annual_value"]
         self.economics["net_annual_value_system"] = (
             self.economics["net_annual_value"] - self.economics["annualized_cost_hpp"]

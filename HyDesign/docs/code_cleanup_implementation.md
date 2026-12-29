@@ -451,3 +451,66 @@ Implementation changes are confined to the following existing files.
 | Outer `AGENTS.md` and this report | Implementation status, formulation, validation evidence and limitations |
 
 The absolute-gap choice is specific to the target policy. Its nominal $10^{-6}$ MWh_IT stopping tolerance is much smaller than the 0.1 MWh_IT regularisation budget. A timeout may leave a substantially larger service gap, as the undersized example demonstrates. The regularisation proof concerns mathematical optima at the same minimum excess count. The small annual throughput coefficient and floating-point tolerances still require inspection of the saved diagnostics. The baseline tag and main development branch remain at `f4197ea`; the extension is available as uncommitted changes for review.
+
+## 12. Revised inference workload and electricity accounting
+
+### Scope and reference configuration, 2026-12-29
+
+The reference scenario represents homogeneous online and offline inference on eight-NVIDIA-L4 servers. A nominal server rating of about 1.5 kW and EUR 23,000 per server motivates the aggregate EUR 15.33 million per nominal MW IT-equivalent. The server representation, WCR, workload shares, active power factor and contractual rates are assumptions for sensitivity analysis. The active factor is a scenario input, independent of any measured L4 power curve. Inactive capacity draws zero power. Activation and deactivation are instantaneous at hourly resolution, with no costs, minimum operating periods or restart delays. These simplifications may understate electricity requirements and overstate the achievable value of shifting work.
+
+| Input | Revised financial notebooks | Compatibility |
+|---|---|---|
+| Nominal capacity $C$ and PUE $p$ | $16/1.15$ MW IT-equivalent, 1.15 | Use saved design and PUE |
+| `wcr` $\rho$, `active_power_factor` $a$ | 0.80, 0.70 | Each defaults to 1 when absent |
+| `epsilon_work` | $0.001/1.15$ MW IT-equivalent, fixed across scenarios | Missing selects saved `epsilon_mw` in facility MW |
+| Firm rate and `flexible_revenue_factor` $\phi$ | EUR 2,600 per MWh IT-equivalent, 0.50 for mixed cases | Shared YAML firm rate EUR 800, factor defaults to 1 |
+| Firm target and flexible completion target | 0.999 each | Zero arrivals disable the class target |
+| `flexible_share` and `delay_hours` | A all firm, B 0.30 and 0 h, C 0.30 and 23 h | No carry across year-end |
+| Throughput and backlog budgets | 0.1 MWh IT-equivalent each when applicable | Backlog budget defaults to zero outside the notebook |
+| `flexible_penalty_beta` and EMS limit | 0.10 and 60 s, one thread | Joint runner uses 30 s unless overridden |
+
+### Dispatch and finance
+
+For interval $\Delta t=1$ h, arrivals are $A_t=\rho C\Delta t$, split $(1-\alpha)A_t$ firm and $\alpha A_t$ flexible. Inflexible service satisfies $S_t+U_t=A_t$. In the mixed case $S_t=S_t^F+S_t^X$. Both use $0\le S_t\le C\Delta t$, $P_{IT,t}=a S_t/\Delta t$, $P_{DC,t}=pP_{IT,t}$. Available wind, PV and battery discharge supply facility consumption, AC charging and curtailment. Unprocessed work draws no power. At WCR 1, lowering $a$ leaves zero computational headroom. If arrivals exceed capacity, immediate-service reference demand can exceed attainable power.
+
+Both inflexible policies and the mixed single-solve MILP retain their priorities. Selected flexible arrivals can finish through $i+D$ inclusive, capped at year-end. The queue opens and closes empty. The mixed objective is
+
+$$
+W_F e_F^{EMS}+W_X z_X+\sum_t(U_t^F+\phi L_t^X)+\lambda_B H+\lambda_Q\sum_t Q_t .
+$$
+
+For budgets $\delta_B,\delta_Q$, use $B=\sum_t(A_t^F+\phi A_t^X)+\delta_B+\delta_Q$, $W_X=B+1$ for a positive quota and zero otherwise, and $W_F=B+W_X+1$. The active factor changes the electricity balance and power-based bounds. The workload bounds and priority spacing remain in computational units. The EMS counts excess exact-service permissions. A time-limited incumbent can have unresolved priorities. Contractual reporting counts hours with positive firm arrivals and $U_t^F/\Delta t$ strictly above `epsilon_work`. This permits eight failed hours at the reference target over 8,760 hours. Flexible completion uses the on-time fraction of incoming flexible volume. Numerical residual checks are separate.
+
+The sizing score remains $NPV_{system}/PV(CAPEX_{system})-k_F(e_F+\beta e_X)$ with reported excess firm failures $e_F$, continuous equivalent shortfall hours $e_X=T\max(0,R_X^\star-R_X)$ for an active flexible class, and $k_F=0.0014945018047955341\,r_F/800$. Recovery ranks independently verified feasible designs by the unpenalised ratio. No new calibration was performed.
+
+Annual compute revenue is $r_F\sum_t S_t^F+\phi r_F\sum_t S_t^X$. Only completed work earns payment. Neither operational nor search penalties enter cash flows. Facility investment is EUR 9.6 million and fixed OPEX EUR 250,000 per year per nominal MW IT-equivalent. Shared infrastructure uses $pC+P_B$. The 25-year project retains full IT replacements at years 5, 10, 15 and 20, battery replacement at year 15, and a 7% project discount rate. Separate annualised cost indicators retain the DC rate of 7.5% and technology rates of 6%.
+
+### Reporting and reproducibility
+
+- Scalar `facility_load_mw` remains the nominal facility input $pC$. The inflexible hourly column with this legacy name represents reference demand $pa\rho C$. Actual power is `served_facility_mw` and `it_power_mw`. The legacy `served_it_energy_mwh` is completed computational work. Use `it_electricity_mwh` for electrical consumption. Processing utilisation is completed work divided by $TC\Delta t$, stored as a fraction. Delivered LCOE uses actual delivered facility electricity.
+- New overplanting and storage indicators divide installed wind plus PV AC and nominal battery MWh respectively by $pa\rho C$. Archived plots preserve the original denominator. The storage indicator excludes DoD and losses. Reassessment of saved dispatch checks the original physical inputs and service contract before changing economic assumptions.
+- In `simple_datacenter_joint_hpp_dc_financial_sizing.ipynb` use `run_mode='single'` for A. In `joint_hpp_dc_financial_sizing_flexible_datacenter.ipynb` use `mode='matched'` for B and C. Both default to fixed designs. The common `plant` table controls sizing by changing selected `fixed` flags to `design`. Set flexible mode to `sizing` for a search. Use `load` with `saved_run` or `saved_runs` to regenerate reports. The two mixed plots share the zero-delay worst 168 hours.
+- Inflexible runs save `hourly_joint_hpp_dc_sizing.csv`, `soc_joint_hpp_dc_sizing.npy` and `annual_summary.csv` for the recovered feasible design. Flexible runs with a recovered dispatch save `csv/hourly_dispatch.csv` and `csv/annual_summary.csv`. Inspect `configuration.json`, `result.json` and `evaluations.csv` for effective inputs, solver evidence, separate penalties and status.
+
+### Local annual validation
+
+Fixed 50 MW wind, 90 MW PV AC, 25 MW / 350 MWh nominal storage, Denmark good-solar 2012 input, 8,760 hourly observations. This test plant exercises both shortages and recovery. No sizing search was performed. All four revised dispatches passed independent recovery and met their active targets with zero sizing penalties. CPLEX returned status 101 in each case. Initial system CAPEX was EUR 449.829 million and discounted lifetime CAPEX EUR 851.502 million throughout.
+
+| Case | Failed firm hours | Flexible completion | Completed MWh IT-eq. | IT MWh | Facility MWh | Revenue MEUR/year | NPV MEUR | NPV/PV CAPEX |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| A, target-aware and all-firm flexible | 6 | Inactive | 97,484.72 | 68,239.30 | 78,475.20 | 253.4603 | 2,045.840 | 2.402626 |
+| B, zero delay | 0 | 99.93883% | 97,484.72 | 68,239.30 | 78,475.20 | 215.4575 | 1,602.972 | 1.882523 |
+| C, 23 hours | 0 | 100% | 97,502.61 | 68,251.83 | 78,489.60 | 215.4808 | 1,603.243 | 1.882842 |
+
+The all-firm runs agreed exactly in hourly work, electrical consumption, battery flows, SOC and curtailment. C recovered 17.892 MWh IT-equivalent compared with B at unchanged firm service. A versus C also changes the customer mix and unit revenue. These are fixed-design results for one year.
+
+Under original assumptions, fixed re-evaluations of archived jobs 30963086 (target aware) and 30963089 (maximum availability) reproduced eight and seven failures and ratios 0.1787940731 and 0.1789694524 respectively. Both ratios agreed within $10^{-12}$. Two earlier flexible records also passed independent replay. Notebook checks covered fixed and matched execution, load, finance and plotting. Both OpenMDAO assemblies constructed in each of the four fixed/design combinations, including their economic bounds. All 176 local thesis tests across 13 modules passed in 168.83 seconds in the activated Windows `hydesign_clean` environment.
+
+Local runs under `results/optimization/` can be located by their identifiers.
+
+| Parent directory | Run identifier and purpose |
+|---|---|
+| `hpp_sizing_runs/joint_hpp_dc_sizing` | `20261229_153233Z_ff4df270_joint_hpp_dc_sizing` (A) |
+| `dc_validation_20261229` | `20261229_153033Z_60638fd9` (all-firm flexible check) |
+| `flexible_datacenter` | `20261229_153219Z_41b8bdbe` (B) and `20261229_153232Z_36ac39a9` (C) |
+| `dc_validation_20261229` | `20261229_152800Z_cee1776a_joint_hpp_dc_sizing` and `20261229_153850Z_8d4a2046_joint_hpp_dc_sizing` (historical re-evaluations) |

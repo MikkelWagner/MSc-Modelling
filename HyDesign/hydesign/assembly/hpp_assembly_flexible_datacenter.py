@@ -7,6 +7,7 @@ from uuid import uuid4
 
 import numpy as np
 
+from hydesign.metrics_simple_datacenter import dc_accounting
 from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
     PhysicalModel, VARIABLE_NAMES, RATIO_OBJECTIVE, OBJECTIVES, economic_bounds, objective_values,
     invalid_objective, linear_penalty_coefficient, economic_objective,
@@ -89,7 +90,7 @@ class HPPFlexibleDatacenter(PhysicalModel):
     processed_it_output = "processed_it_mw"
 
     def ems_options(self, cfg):
-        return dict({name: cfg[name] for name in ("wcr", "flexible_share", "delay_hours", "flexible_target")},
+        return dict({name: cfg[name] for name in ("flexible_share", "delay_hours", "flexible_target")},
                     backlog_penalty_budget_mwh=cfg.get("backlog_penalty_budget_mwh", 0.),
                     flexible_revenue_factor=cfg.get("flexible_revenue_factor", 1.))
 
@@ -122,13 +123,17 @@ class HPPFlexibleDatacenter(PhysicalModel):
         self.started = perf_counter()
         try:
             validate_design(self.design, self.variables)
-            self.prob.set_val("facility_load_mw", design[-1]*self.sim_pars["pue"])
-            return super().evaluate(*design[:-1])
+            # Match the inflexible adapter after EGO's floating-point scaling round trip.
+            self.design[3] = float(round(self.design[3]))
+            self.prob.set_val("facility_load_mw", self.design[-1]*self.sim_pars["pue"])
+            return super().evaluate(*self.design[:-1])
         except Exception as exc:
             if not self.sizing:
                 raise
             score = self.bounds["rejection_score"]
-            self.record = dict(design=self.design, status="NO_VALIDATED_DISPATCH", error=str(exc),
+            # Nonfinite rejected inputs cannot be written as JSON numbers.
+            rejected = [v if np.isfinite(v) else None for v in self.design]
+            self.record = dict(design=rejected, status="NO_VALIDATED_DISPATCH", error=str(exc),
                                sizing_score=score, physical_validation_passed=False,
                                completed_at=time(), seconds=perf_counter()-self.started)
             self._save_evaluation()
@@ -139,6 +144,8 @@ class HPPFlexibleDatacenter(PhysicalModel):
         names = (*self.cost_output_names, *SCALAR_OUTPUTS, "served_it_energy_mwh", "it_capacity_mw")
         self.economics = {k: self.prob.get_val(k).item() for k in names}
         e = self.economics
+        e.update(dc_accounting(self.sim_pars, self.design[-1], self.hourly,
+                               self.design[2]*self.design[3], self.design[5], b_E))
         e.update(workload_revenue(self.sim_pars, self.metrics))
         np.testing.assert_allclose(e["Revenue_dc"], e["firm_revenue"]+e["flexible_revenue"], rtol=1e-10, atol=1e-6)
         e["net_annual_value_system"] = e["Revenue_dc"]-e["annualized_cost_hpp"]-e["annualized_cost_dc"]
@@ -147,7 +154,7 @@ class HPPFlexibleDatacenter(PhysicalModel):
         self.record = dict(design=self.design, metrics=self.metrics, solver_status=self.solver_status,
             status="FEASIBLE" if self.metrics["targets_met"] else "BELOW_TARGET",
             scoring=scoring, physical_validation_passed=True, completed_at=time(),
-            economics={k: v if np.isfinite(v) else None for k, v in e.items()},
+            economics={k: v if v is not None and np.isfinite(v) else None for k, v in e.items()},
             sizing_score=score, seconds=perf_counter()-self.started)
         self._save_evaluation()
         return np.array([score])

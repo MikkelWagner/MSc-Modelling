@@ -22,6 +22,7 @@ from hydesign.finance.finance_simple_datacenter import (
     CAPEX_INPUTS, OPEX_INPUTS, FINANCE_PARAMETERS, OUTPUT_NAMES, finance_simple_datacenter, reconstruct_costs,
 )
 from hydesign.metrics_flexible_datacenter import validate_workload
+from hydesign.metrics_simple_datacenter import check_dc_accounting
 from hydesign.simple_datacenter_sizing_utils import ROOT, physical_inputs, read_configuration, write_json_atomic
 from hydesign.sizing_native_joint_hpp_dc_sizing import prepare_configuration, _run_phase, _worker
 from hydesign.thesis_paths import output_directory, results_path
@@ -83,6 +84,9 @@ def export_csv(result):
     summary.update({k: cfg[k] for k in ("wcr", "pue", "flexible_share", "delay_hours",
         "reliability_target", "flexible_target", "epsilon_mw", "datacenter_firm_revenue_per_mwh_it")})
     summary.update(workload_revenue(cfg, record["metrics"]))
+    if cfg.get("epsilon_work") is not None:
+        summary["epsilon_work"] = cfg["epsilon_work"]
+        summary["epsilon_mw"] = cfg["epsilon_work"] * cfg["pue"] * cfg.get("active_power_factor", 1.)
     summary.update(run_directory=str(directory), independently_validated=record.get("independently_validated", False),
                    evaluated_designs=result.get("evaluated_designs"), run_seconds=result.get("seconds"),
                    final_status=result.get("final_status"))
@@ -116,6 +120,7 @@ def replay(record, directory, cfg, bounds=None):
     if len(hourly["wind_mw"]) != 8760:
         raise ValueError("Expected 8760 hourly intervals")
     metrics = validate_workload(hourly, soc, record["solver_status"], capacity=d[-1],
+        active_power_factor=cfg.get("active_power_factor", 1.), epsilon_work=cfg.get("epsilon_work"),
         power=d[-3], energy=d[-3]*d[-2], depth=cfg["battery_depth_of_discharge"],
         efficiency=cfg["battery_charge_efficiency"], initial_soc=cfg["battery_initial_soc"],
         **{k: cfg[k] for k in ("wcr", "flexible_share", "delay_hours", "reliability_target",
@@ -140,7 +145,10 @@ def replay(record, directory, cfg, bounds=None):
                        forgone_revenue=potential_firm+potential_flexible-firm_payment-flexible_payment)
     for key, value in checked.items():
         np.testing.assert_allclose(economics[key], value, rtol=1e-10, atol=1e-6, err_msg=key)
+    check_dc_accounting(cfg, d, hourly, economics)
     costs = reconstruct_costs(cfg, d, hourly["wind_mw"])
+    for key in costs.keys() & economics.keys():
+        np.testing.assert_allclose(economics[key], costs[key], rtol=1e-9, atol=1e-6, err_msg=key)
     inputs = {k: costs[k] for k in CAPEX_INPUTS + OPEX_INPUTS}
     inputs.update(served_it_energy_mwh=metrics["firm_processed_mwh"]+metrics["flexible_processed_mwh"],
                   datacenter_firm_revenue_per_mwh_it=rate,
@@ -218,7 +226,7 @@ def recover(evaluations, cfg, bounds, sizing, started_at):
                               "VALIDATED_BELOW_TARGET" if fixed else "NO_VALIDATED_FEASIBLE_SOLUTION_FOUND"))
 
 
-def run_flexible_datacenter(*, variables, wcr, flexible_share, delay_hours, flexible_target,
+def run_flexible_datacenter(*, variables, wcr=1., flexible_share, delay_hours, flexible_target,
                             reliability_target, backlog_penalty_budget_mwh=0.,
                             flexible_revenue_factor=1., flexible_penalty_beta=DEFAULT_BETA, **overrides):
     """Use the shared financial YAML and joint fixed/design variable conventions."""

@@ -17,6 +17,40 @@ VARIABLE_NAMES = (
     "surface_azimuth [deg]", "DC_AC_ratio", "b_P [MW]", "b_E_h [h]",
 )
 
+def notebook_variables(plant):
+    """Convert the common notebook table (status, value, bounds) to native inputs."""
+    variables = {}
+    for name, (status, value, bounds) in plant.items():
+        if status == "design" and bounds is None:
+            raise ValueError(f"{name} is fixed-only in the joint runner")
+        var = dict(var_type=status, value=value)
+        if bounds is not None:
+            var.update(limits=bounds, types="int" if name == "Nwt" else "float")
+        variables[name] = var
+    return variables
+
+
+def reference_summary(variables, pue, wcr, active_power_factor, firm_rate, flexible_share=0., factor=1.):
+    """Label the configured point separately from any subsequent sizing incumbent."""
+    from hydesign.metrics_simple_datacenter import dc_reference
+    value = {k: v["value"] for k, v in variables.items()}
+    capacity = value["it_capacity_mw [MW_IT]"]
+    ref = dc_reference(capacity, pue, wcr, active_power_factor)
+    return {
+        "Nominal IT [MW IT-eq.]": capacity, "Nominal facility [MW]": ref["nominal_facility_capacity_mw"],
+        "WCR": wcr, "Active power factor": active_power_factor, "PUE": pue,
+        "Incoming work [MWh IT-eq./h]": ref["incoming_workload_per_hour"],
+        "Computational headroom [MW IT-eq.]": ref["computational_headroom_mw"],
+        "Reference facility demand [MW]": ref["reference_facility_demand_mw"],
+        "Maximum facility power [MW]": ref["max_facility_power_mw"],
+        "Firm arrivals only [MW facility]": (1-flexible_share)*ref["reference_facility_demand_mw"],
+        "Firm rate [EUR/MWh IT-eq.]": firm_rate,
+        **({"Flexible rate [EUR/MWh IT-eq.]": factor*firm_rate} if flexible_share else {}),
+        "Wind [MW]": value["Nwt"]*value["p_rated [MW]"], "PV [MW AC]": value["solar_MW [MW AC]"],
+        "Battery [MW]": value["b_P [MW]"], "Battery [MWh]": value["b_P [MW]"]*value["b_E_h [h]"],
+    }
+
+
 def read_configuration(path):
     import yaml
     return yaml.safe_load(Path(path).read_text(encoding="utf8"))

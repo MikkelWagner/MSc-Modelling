@@ -127,11 +127,18 @@ class ITCapacityTests(unittest.TestCase):
         reloaded=runner.load_joint_it_scenarios(batch)
         self.assertTrue(reloaded.wind_MW.isna().all())
 
-    def test_notebook_adds_mode_without_changing_joint_configuration(self):
+    def test_notebook_reference_and_configurable_joint_sizing(self):
         notebook=json.loads((runner.ROOT/'docs/notebooks/simple_datacenter_joint_hpp_dc_financial_sizing.ipynb').read_text(encoding='utf8'))
         ns={}
         exec(''.join(notebook['cells'][1]['source']),ns)
-        self.assertEqual(len(ego.get_design_vars(ns['config']['variables'])[0]),5)
+        v = deepcopy(ns['config']['variables'])
+        self.assertEqual(len(ego.get_design_vars(v)[0]), 0)
+        self.assertAlmostEqual(v[adapter.IT_NAME]['value'], 16/1.15)
+        self.assertEqual(v['b_E_h [h]']['limits'], [1, 20])
+        for key in (adapter.IT_NAME, 'Nwt', 'solar_MW [MW AC]', 'b_P [MW]', 'b_E_h [h]'):
+            v[key]['var_type'] = 'design'
+        self.assertEqual(len(ego.get_design_vars(v)[0]), 5)
+        self.assertEqual(ns['it_sensitivity_overrides']['ems_time_limit_seconds'], 60)
         self.assertEqual(ns['it_capacity_scenarios_mw'],[15,20,25,30])
         self.assertEqual(ns['it_sensitivity_overrides']['hpp_sizing_time_limit_seconds'],1800)
         self.assertEqual(ns['it_sensitivity_overrides']['n_seed'],0)

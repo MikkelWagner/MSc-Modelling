@@ -336,12 +336,20 @@ def evaluate_saved_finance(result_path, config, overrides=None):
     d = best["design"]
     if len(hourly["wind_mw"]) != 8760:
         raise ValueError("Expected a complete hourly representative year")
-    np.testing.assert_allclose(hourly["facility_load_mw"], d[-1] * old_config["pue"])
+    from hydesign.metrics_simple_datacenter import check_dc_hourly, check_dc_accounting
+    a, rho = old_config.get("active_power_factor", 1.), old_config.get("wcr", 1.)
+    eps = old_config.get("epsilon_work")
+    np.testing.assert_allclose(hourly["facility_load_mw"], d[-1] * old_config["pue"] * a * rho)
+    np.testing.assert_allclose(hourly["firm_demand_it_mw"], d[-1]*rho, atol=1e-8, rtol=0)
+    check_dc_hourly(hourly, d[-1], d[-1]*rho, hourly["served_firm_it_mw"],
+                    hourly["unserved_firm_it_mw"], a)
+    check_dc_accounting(old_config, d, hourly, best["economics"])
     validate_dispatch_policy(old_config, best["solver_status"])
     residuals = validate_dispatch(hourly, soc, best["solver_status"], d[9], d[9] * d[10],
         old_config["battery_depth_of_discharge"], old_config["battery_charge_efficiency"],
-        old_config["battery_initial_soc"], old_config["pue"])
-    metrics = firm_load_metrics(hourly["unserved_facility_mw"], epsilon_mw=old_config["epsilon_mw"])
+        old_config["battery_initial_soc"], old_config["pue"], active_power_factor=a)
+    metrics = firm_load_metrics(hourly["unserved_facility_mw"], unserved_work=hourly["unserved_firm_it_mw"],
+        epsilon_work=eps, epsilon_mw=old_config["epsilon_mw"] if eps is None else old_config["pue"]*a*eps)
     for name in ("LOLH", "EENS", "firm_reliability"):
         np.testing.assert_allclose(metrics[name], best["metrics"][name], rtol=1e-10, atol=1e-6)
     allowed = int(np.floor((1 - old_config["reliability_target"]) * 8760 + 1e-9))
@@ -360,7 +368,13 @@ def evaluate_saved_finance(result_path, config, overrides=None):
                          ("battery_throughput_penalty_budget_mwh", .1),
                          ("reliability_target", old_config["reliability_target"])):
         effective[key] = old_config.get(key, default)
-    # Saved operation cannot be reinterpreted with changed PUE or battery physics.
+    # Inherit absent operational settings from the archived run, never reprice changed physics.
+    for key, original_value in (("wcr", rho), ("active_power_factor", a), ("epsilon_work", eps)):
+        if effective.get(key, original_value) != original_value:
+            raise ValueError(f"Saved operation requires the original {key}")
+        if original_value is not None:
+            effective[key] = original_value
+    effective["epsilon_mw"] = old_config["epsilon_mw"]
     for key in ("pue", "battery_charge_efficiency", "battery_depth_of_discharge", "battery_initial_soc"):
         if effective[key] != old_config[key]:
             raise ValueError(f"Saved operation requires the original {key}")

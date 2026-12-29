@@ -87,9 +87,11 @@ def dispatch_plots(run, out):
     if h is None:
         run["notes"].append("Dispatch plots unavailable: no complete validated hourly data.")
         return
-    eps = run["best"]["metrics"]["epsilon_mw"]
+    work_eps = run["settings"].get("epsilon_work")
+    eps = run["best"]["metrics"]["epsilon_mw"] if work_eps is None else work_eps
+    shortfall = "unserved_facility_mw" if work_eps is None else "unserved_firm_it_mw"
     if len(h) >= 168:
-        start, end = worst_window(h.unserved_facility_mw, eps)
+        start, end = worst_window(h[shortfall], eps)
         week = h.iloc[start:end].copy()
         edges = np.arange(start, end+1)
         if run["times"] is not None:
@@ -119,7 +121,7 @@ def dispatch_plots(run, out):
         else:
             axes[2].set_xlabel("Simulation hour (zero-based)")
         axes[2].set_xlim(edges[0], edges[-1])
-        failures = int((week.unserved_facility_mw > eps).sum())
+        failures = int((week[shortfall] > eps).sum())
         fig.suptitle(f"Worst service week | {failures} failed hours / 168 | Facility: {week.facility_load_mw.iloc[0]:.2f} MW\n"
                      f"Direct: {week.direct_renewable_mw.sum():,.0f} MWh | Battery: {week.discharge_mw.sum():,.0f} MWh | "
                      f"Unserved: {week.unserved_facility_mw.sum():,.0f} MWh")
@@ -128,7 +130,7 @@ def dispatch_plots(run, out):
         if run["times"] is not None:
             week.insert(0, "timestamp", run["times"][start:end])
         week["soc_start_mwh"], week["soc_end_mwh"] = soc[start:end], soc[start+1:end+1]
-        week["failed_hour"] = week.unserved_facility_mw > eps
+        week["failed_hour"] = week[shortfall] > eps
         week.to_csv(out / "selected_week.csv", index=False)
         pd.DataFrame([dict(start_hour=start, end_hour_exclusive=end, failed_hours=failures,
                           EENS_MWh=week.unserved_facility_mw.sum(),
@@ -141,6 +143,9 @@ def dispatch_plots(run, out):
                                   ("renewable_available_mw", "Total available renewables", "renewable"),
                                   ("served_facility_mw", "Delivered facility power", "battery")):
         ax.plot(np.arange(1, len(h)+1), np.sort(h[column])[::-1], color=COLORS[color], label=label)
+    if "it_power_mw" in h:
+        ax.plot(np.arange(1, len(h)+1), np.sort(h.it_power_mw)[::-1],
+                color=COLORS["it"], label="IT electrical power")
     ax.axhline(h.facility_load_mw.iloc[0], color=COLORS["demand"], ls="--", label="Facility demand")
     ax.set(xlabel="Ranked hours (each curve sorted independently)", ylabel="Power [MW]", title="Power duration curves")
     ax.legend()
@@ -189,16 +194,16 @@ def economics_and_capacity(run, out):
         run["notes"].append("Cost plot skipped: incomplete saved cost columns.")
     keys = [("Wind", "wind_MW", "wind"), ("Solar PV AC", "pv_MW", "pv"),
             ("Combined renewables", "renewable_MW", "renewable"), ("Battery power", "battery_MW", "battery"),
-            ("DC facility demand", "facility_MW", "demand"), ("Installed DC IT", "it_MW", "it")]
+            ("Reference DC demand", "facility_MW", "demand"), ("Nominal IT (eq.)", "it_MW", "it")]
     fig, (ax, info) = plt.subplots(1, 2, figsize=(11, 4.8), layout="constrained", gridspec_kw={"width_ratios":[1.7, 1]})
     bars = ax.barh([v[0] for v in keys], [r.get(v[1], np.nan) for v in keys], color=[COLORS[v[2]] for v in keys])
     ax.bar_label(bars, fmt="%.2f", padding=4); ax.invert_yaxis(); ax.margins(x=.17)
-    ax.set(xlabel="Power capacity / demand [MW]", title="Final optimized system capacities")
+    ax.set(xlabel="Power capacity / demand [MW]", title="Validated system capacities")
     info.axis("off")
-    info.text(0, .9, f"Renewable overplanting: {r.get('overplanting', np.nan):.2f} x\n\n"
+    info.text(0, .9, f"Renewables / reference demand: {r.get('overplanting', np.nan):.2f} x\n\n"
               f"Nominal battery energy: {r.get('battery_MWh', np.nan):,.1f} MWh\n\n"
               f"Nominal duration E/P: {r.get('battery_duration_h', np.nan):.2f} h\n\n"
-              f"Nominal E / facility demand: {r.get('storage_per_demand_h', np.nan):.2f} h\n\n"
+              f"Nominal E / reference demand: {r.get('storage_per_demand_h', np.nan):.2f} h\n\n"
               f"Achieved firm reliability: {100*r['achieved_reliability']:.4f}%\n"
               f"Requested target: {100*r['reliability_target']:.4f}%\n\n"
               "Independently validated feasible design\nGlobal optimality is not asserted.", va="top", fontsize=10)

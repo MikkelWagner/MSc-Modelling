@@ -23,7 +23,7 @@ def comparison_plots(runs, out):
     save(fig, out, "comparison_objective")
     fig, axes = plt.subplots(2, 1, figsize=(max(9, len(valid)*1.5), 7), layout="constrained", sharex=True)
     series = [("wind_MW", "Wind", "wind"), ("pv_MW", "PV AC", "pv"),
-              ("battery_MW", "Battery", "battery"), ("facility_MW", "Facility demand", "demand"),
+              ("battery_MW", "Battery", "battery"), ("facility_MW", "Reference demand", "demand"),
               ("it_MW", "Installed IT", "it")]
     for i, (key, label, color) in enumerate(series):
         if key in valid:
@@ -42,7 +42,7 @@ def comparison_plots(runs, out):
             comparable = False
             notes.append(f"{key} differs across runs: these are not a controlled fixed-DC reliability sweep.")
     relevant = [r for r in runs if r["accepted"]]
-    keys = ("hpp_sizing_site", "year", "pue", "project_discount_rate", "tax_rate",
+    keys = ("hpp_sizing_site", "year", "pue", "wcr", "active_power_factor", "epsilon_work", "project_discount_rate", "tax_rate",
             "datacenter_firm_revenue_per_mwh_it", "wind_turbine_cost", "solar_PV_cost",
             "battery_energy_cost", "battery_depth_of_discharge", "battery_charge_efficiency")
     for key in keys:
@@ -65,7 +65,7 @@ def comparison_plots(runs, out):
             ax.set_xlim(max(0, target.min()-margin), min(100, target.max()+margin))
 
     specs = [
-        ("comparison_overplanting_reliability", [("overplanting", "Renewable overplanting", "renewable", 1)], "(Wind + PV AC) / facility demand [-]"),
+        ("comparison_overplanting_reliability", [("overplanting", "Renewable overplanting", "renewable", 1)], "(Wind + PV AC) / reference facility demand [-]"),
         ("comparison_renewable_capacity_reliability", [("wind_MW", "Wind", "wind", 1), ("pv_MW", "PV AC", "pv", 1)], "Installed renewable capacity [MW]"),
         ("comparison_hpp_capex_reliability", [("CAPEX_hpp", "HPP initial CAPEX", "renewable", 1e-6)], "HPP initial CAPEX [million EUR]"),
         ("comparison_objective_reliability", [(OBJECTIVE, "Validated final objective", "wind", 1)], OBJECTIVE_LABEL),

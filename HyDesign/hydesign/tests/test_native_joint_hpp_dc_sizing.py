@@ -86,6 +86,8 @@ class JointTests(unittest.TestCase):
                 FINANCE_PARAMETERS, INPUT_NAMES, OUTPUT_NAMES, SCALAR_OUTPUTS,
                 finance_simple_datacenter, reconstruct_costs)
             raw=reconstruct_costs(self.cfg,d,supplied)
+            # The physical stub otherwise carries a placeholder HPP investment.
+            physical.economics.update(raw)
             raw.update(served_it_energy_mwh=physical.economics['served_it_energy_mwh'],
                        datacenter_firm_revenue_per_mwh_it=self.cfg['datacenter_firm_revenue_per_mwh_it'])
             finance=finance_simple_datacenter(**{k:self.cfg[k] for k in FINANCE_PARAMETERS})
@@ -631,7 +633,11 @@ class JointTests(unittest.TestCase):
         self.assertEqual(namespace['run_mode'],'single')
         self.assertEqual(cfg['joint_penalty_mode'],'linear')
         self.assertEqual(cfg['joint_penalty_coefficient'],adapter.LINEAR_PENALTY_COEFFICIENT)
-        self.assertEqual(namespace['revenue_scenarios'],[800])
+        self.assertEqual(namespace['revenue_scenarios'],[2600])
+        self.assertEqual(cfg['dispatch_policy'], 'max_to_reliability_target')
+        self.assertEqual(cfg['wcr'], .8)
+        self.assertEqual(cfg['active_power_factor'], .7)
+        self.assertEqual(cfg['epsilon_work'], .001/1.15)
         self.assertEqual(cfg['reliability_target'],.999)
         for key in ('joint_penalty_gamma','joint_penalty_A','joint_penalty_lambda','joint_penalty_epsilon'):
             self.assertNotIn(key,adapter.penalty_parameters(cfg))

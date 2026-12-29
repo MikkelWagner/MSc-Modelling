@@ -69,7 +69,9 @@ def main():
     week["soc_start_mwh"] = soc[start:end]
     week["soc_end_mwh"] = soc[start + 1:end + 1]
     epsilon = float(best["metrics"].get("epsilon_mw", 1e-3))
-    week["failed_hour"] = week.unserved_facility_mw > epsilon
+    work_eps = best["metrics"].get("epsilon_work")
+    week["failed_hour"] = (week.unserved_facility_mw > epsilon if work_eps is None
+                           else week.unserved_firm_it_mw > work_eps)
     demand = float(week.facility_load_mw.sum())
     supplied = float(week.served_facility_mw.sum())
     direct_energy = float(week.direct_renewable_to_facility_mw.sum())
@@ -95,7 +97,7 @@ def main():
         "eens_mwh": float(week.unserved_facility_mw.sum()),
         "lolh": int(week.failed_hour.sum()),
         "firm_reliability": float(1 - week.failed_hour.mean()),
-        "epsilon_mw": epsilon,
+        "epsilon_mw": epsilon, "epsilon_work": work_eps,
         "soc_start_mwh": float(soc[start]),
         "soc_end_mwh": float(soc[end]),
         "battery_depth_of_discharge": depth_of_discharge,

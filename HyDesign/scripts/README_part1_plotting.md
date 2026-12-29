@@ -76,10 +76,16 @@ targets are separate observations, not averaged or treated as a trend.
   the existing `firm_load_metrics` / `validate_dispatch`. The previous weekly
   plot was a monolithic command, so the new script retains its AC-bus accounting
   and colors without calling its different minimum-generation week selection.
-- Overplanting = `(wind MW + PV AC MW) / facility demand MW`, including PUE in
-  facility demand; battery power is excluded. Nominal energy = `b_P * b_E_h`.
-  Energy [MWh] is never placed on the power [MW] axis. Nominal energy / facility
-  demand is a sizing ratio, **not usable autonomy**: DoD and losses are excluded.
+- For revised runs the denominator for both overplanting and storage is reference
+  facility demand `PUE * active_power_factor * wcr * installed_IT` [MW]. Divide
+  installed wind plus PV AC [MW] or nominal battery energy `b_P * b_E_h` [MWh]
+  by this demand. The resulting storage hours exclude DoD and conversion losses.
+  Archived runs without the new reference field keep their original facility
+  demand denominator. `nominal_facility_MW` records installed capacity separately.
+- Count firm failures directly from lost computational work above `epsilon_work`
+  when supplied. Older records retain the original facility-MW threshold. EENS,
+  delivered LCOE and electrical plots use physical MWh or MW. The duration curve
+  distinguishes IT and facility electricity when actual IT power is available.
 - Direct renewable supply = served facility power minus battery discharge.
   Wind and PV shares of direct supply/charging cannot be recovered individually
   from the common-bus dispatch, so they remain combined. Charge and discharge

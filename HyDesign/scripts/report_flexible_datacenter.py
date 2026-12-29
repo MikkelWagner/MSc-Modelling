@@ -57,6 +57,9 @@ def run_information(run):
             "Time-limited incumbents": run.get("time_limited_evaluations"),
             "Design evaluations": run.get("evaluated_designs", 0), "Run time [s]": run.get("seconds"),
             "WCR": c["wcr"], "Flexible share": c["flexible_share"], "Delay [h]": c["delay_hours"],
+            "Active power factor": c.get("active_power_factor", 1.),
+            "Firm tolerance [MW IT-eq.]": c.get("epsilon_work"),
+            "Legacy tolerance [MW facility]": c.get("epsilon_mw") if c.get("epsilon_work") is None else None,
             "PUE": c["pue"], "Flexible revenue factor": c.get("flexible_revenue_factor", 1.),
             "Firm rate [EUR/MWh IT-eq.]": c["datacenter_firm_revenue_per_mwh_it"],
             "Flexible rate [EUR/MWh IT-eq.]": c["datacenter_firm_revenue_per_mwh_it"] * c.get("flexible_revenue_factor", 1.),
@@ -76,6 +79,11 @@ def run_information(run):
         "Wind [MW]": design["Nwt"]*design["p_rated [MW]"],
         "Battery energy [MWh]": design["b_P [MW]"]*design["b_E_h [h]"],
         "Facility nameplate [MW]": design["it_capacity_mw [MW_IT]"]*c["pue"],
+        "Nominal IT capacity [MW IT-eq.]": r["design"][-1],
+        "Reference demand [MW]": r["economics"].get("reference_facility_demand_mw"),
+        "Maximum facility power [MW]": r["economics"].get("max_facility_power_mw"),
+        "Wind + PV AC / reference demand": r["economics"].get("overplanting"),
+        "Nominal battery MWh / reference MW [h]": r["economics"].get("storage_per_demand_h"),
         "Policy": s.get("workload_policy", s["dispatch_policy"]),
         "CPLEX termination": s["termination"], "CPLEX time [s]": s["stages"][0]["seconds"],
         "CPLEX best bound [MWh IT-eq.]": s["stages"][0]["best_bound"],
@@ -116,6 +124,13 @@ def service_results(run):
         "Flexible penalty [-]": scoring.get("flexible_penalty"),
         "Penalised EGO score [-]": r.get("sizing_score"),
         "Quota deficit [% of flexible arrivals]": 100*v/m["flexible_arrivals_mwh"] if m["flexible_arrivals_mwh"] else None,
+        "Incoming work [MWh IT-eq.]": m["firm_arrivals_mwh"] + m["flexible_arrivals_mwh"],
+        "Completed work [MWh IT-eq.]": m["firm_processed_mwh"] + m["flexible_processed_mwh"],
+        "Lost work [MWh IT-eq.]": m["firm_lost_mwh"] + m["flexible_lost_mwh"],
+        "Processing utilisation [%]": percent(e.get("processing_utilisation")),
+        "IT electricity [MWh]": e.get("it_electricity_mwh"),
+        "Facility electricity [MWh]": e.get("served_facility_energy_mwh"),
+        "Initial CAPEX [EUR]": e.get("CAPEX_system"), "IRR [%]": percent(e.get("IRR_system")),
         "Firm completed [MWh IT-eq.]": m["firm_processed_mwh"], "Firm lost [MWh IT-eq.]": m["firm_lost_mwh"],
         "Flexible completed [MWh IT-eq.]": m["flexible_processed_mwh"], "Flexible lost [MWh IT-eq.]": m["flexible_lost_mwh"],
         "Firm revenue [EUR/year]": revenue["firm_revenue"],
@@ -210,7 +225,8 @@ def worst_week_figure(runs):
                  fontsize=12)
     rows = [
         ("AC bus [MW]", [("wind_mw", "Wind", "wind"), ("pv_mw", "PV", "pv"),
-                         ("served_facility_mw", "Actual facility demand", "demand")]),
+                         ("served_facility_mw", "Facility", "demand"),
+                         ("it_power_mw", "IT electricity", "it")]),
         ("Battery [MW AC]", [("charge_mw", "Charge", "renewable"), ("discharge_mw", "Discharge", "battery")]),
         ("Stored energy [MWh]", []),
         ("Processed per hour\n[MWh IT-eq.]", [("firm_processed", "Firm", "demand"), ("flexible_processed", "Flexible", "renewable")]),
@@ -223,6 +239,8 @@ def worst_week_figure(runs):
             if col == 0:
                 ax.set_ylabel(unit)
             for key, label, color in fields:
+                if key not in h and key == "it_power_mw":  # Pre-conversion archives
+                    continue
                 ax.stairs(h[key][window], edges, baseline=None, label=label, color=COLORS[color], lw=1.35)
             if not fields:
                 ax.plot(edges, h["soc_mwh"][start:stop+1], label="Battery SOC", color=COLORS["battery"])

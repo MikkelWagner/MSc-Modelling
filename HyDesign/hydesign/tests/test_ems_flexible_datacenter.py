@@ -4,10 +4,11 @@ from os import getpid
 from pathlib import Path
 from tempfile import TemporaryDirectory
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 import numpy as np
 from docplex.mp.model import Model
+from sklearn.preprocessing import MinMaxScaler
 
 from hydesign.ems.ems_flexible_datacenter import add_queue, ems_flexible_datacenter
 from hydesign.ems.ems_simple_datacenter_max_reliability import dispatch_inflexible
@@ -15,7 +16,7 @@ from hydesign.assembly.hpp_assembly_flexible_datacenter import (
     HPPFlexibleDatacenter, sizing_bounds, sizing_objective,
 )
 from hydesign.assembly.hpp_assembly_simple_datacenter_joint_hpp_dc_sizing import (
-    objective_values, invalid_objective, RATIO_OBJECTIVE,
+    objective_values, invalid_objective, PhysicalModel, RATIO_OBJECTIVE, VARIABLE_NAMES,
 )
 from hydesign.ems.ems_flexible_datacenter import priority_certificate
 from hydesign.sizing_flexible_datacenter import (
@@ -205,18 +206,179 @@ class DispatchTests(unittest.TestCase):
                 delay_hours=0, reliability_target=1., flexible_target=1., epsilon_mw=.001,
                 pue=1., power=0, energy=0, depth=1, efficiency=1, initial_soc=0)
 
+    def test_omitted_conversion_settings_use_full_load_and_physical_tolerance(self):
+        h, _, status, m = ems_flexible_datacenter(
+            [1.9991, 1.9989], np.zeros(2), 0, 0, 1, 1, 0, 1., 2.,
+            flexible_share=0., delay_hours=0, reliability_target=1., flexible_target=1.)
+        self.assertEqual((status["wcr"], status["active_power_factor"], status["epsilon_work"]),
+                         (1., 1., None))
+        np.testing.assert_allclose(h["firm_arrivals"], [1., 1.])
+        np.testing.assert_allclose(h["served_facility_mw"], 2*h["it_power_mw"])
+        self.assertEqual(m["failed_firm_hours"], 1)
+
+    def test_inference_reference_and_revenue(self):
+        from hydesign.assembly.hpp_assembly_flexible_datacenter import workload_revenue
+        from hydesign.metrics_simple_datacenter import dc_reference
+        c = 16/1.15
+        ref = dc_reference(c, 1.15, .8, .7)
+        np.testing.assert_allclose([c, ref["incoming_workload_per_hour"], ref["computational_headroom_mw"],
+                                    ref["reference_facility_demand_mw"], ref["max_facility_power_mw"]],
+                                   [13.913043, 11.130435, 2.782609, 8.96, 11.2], atol=1e-6)
+        for a in (.7, 1.):
+            h, _, status, m = dispatch([16.], capacity=c, wcr=.8, share=.3, delay=23,
+                                       pue=1.15, active_power_factor=a, flexible_revenue_factor=.5)
+            np.testing.assert_allclose([h["firm_arrivals"][0], h["flexible_arrivals"][0]],
+                                       [7.791304, 3.339130], atol=1e-6)
+            self.assertAlmostEqual(1.15*.7*h["firm_arrivals"][0], 6.272)
+            self.assertAlmostEqual(h["processing_utilisation"][0], .8)
+            self.assertAlmostEqual(status["operating_cost_bound_mwh"], c*.8*.85+.1)
+            payments = workload_revenue(dict(datacenter_firm_revenue_per_mwh_it=2600.,
+                                             flexible_revenue_factor=.5), m)
+            self.assertAlmostEqual((payments["firm_revenue"]+payments["flexible_revenue"])*8760,
+                                   215480765.2173913, places=5)
+            if a == .7:
+                np.testing.assert_allclose([8760*h[key][0] for key in
+                    ("completed_workload_mwh", "it_power_mw", "served_facility_mw")],
+                    [97502.608696, 68251.826087, 78489.6], atol=1e-6)
+
+    def test_work_threshold_and_single_wcr_application(self):
+        for a, p in [(.7, 1.), (1., 2.)]:
+            for share in (0., .5):
+                firm = .8*(1-share)
+                wind = p*a*np.array([firm-.0008, firm-.0009])
+                h, _, _, m = dispatch(wind, capacity=1., wcr=.8, share=share, pue=p,
+                                      active_power_factor=a, epsilon_work=.001/1.15, flexible_revenue_factor=.5)
+                self.assertEqual(m["failed_firm_hours"], 1)
+                np.testing.assert_allclose(h["firm_lost"], [.0008, .0009], atol=1e-8)
+
+    def test_replay_requires_saved_conversion_and_work_contract(self):
+        from hydesign.metrics_simple_datacenter import validate_dispatch_policy
+        archived = dict(dispatch_policy="maximum_availability")
+        validate_dispatch_policy(archived, archived)
+        saved = dict(archived, wcr=.8, active_power_factor=.7, epsilon_work=.001/1.15)
+        validate_dispatch_policy(saved, saved)
+        for key in ("wcr", "active_power_factor", "epsilon_work"):
+            with self.assertRaisesRegex(ValueError, key):
+                validate_dispatch_policy(dict(saved, **{key: 1.}), saved)
+
+    def test_replay_detects_wrong_it_power_and_inactive_draw(self):
+        from hydesign.metrics_flexible_datacenter import validate_workload
+        h, soc, status, m = dispatch([0., .7], active_power_factor=.7, capacity=1.)
+        np.testing.assert_allclose(h["it_power_mw"], [0., .7])
+        np.testing.assert_allclose(h["backlog"], [.5, 0.])
+        h["it_power_mw"][0] = .1
+        with self.assertRaises(AssertionError):
+            validate_workload(h, soc, status, capacity=1., wcr=.5, flexible_share=1.,
+                              delay_hours=1, reliability_target=1., flexible_target=1.,
+                              epsilon_mw=.001, pue=1., power=0, energy=0, depth=1,
+                              efficiency=1, initial_soc=0, active_power_factor=.7)
+
+    def test_four_modes_nominal_costs_and_bounds(self):
+        from hydesign.finance.finance_simple_datacenter import reconstruct_costs
+        for hpp in ("fixed", "design"):
+            for dc in ("fixed", "design"):
+                v = fixed_variables(16/1.15)
+                for key in ("Nwt", "solar_MW [MW AC]", "b_P [MW]", "b_E_h [h]"):
+                    v[key]["var_type"] = hpp
+                v[VARIABLE_NAMES[-1]]["var_type"] = dc
+                cfg = prepare_configuration(CONFIG, dict(variables=v, wcr=.8, active_power_factor=.7,
+                    epsilon_work=.001/1.15, flexible_share=.3, flexible_target=.999,
+                    datacenter_firm_revenue_per_mwh_it=2600., flexible_revenue_factor=.5))
+                legacy = dict(cfg, active_power_factor=1., wcr=1.)
+                bounds = sizing_bounds(cfg, v)
+                self.assertAlmostEqual(bounds["effective_penalty_per_excess_hour"], .004857130865585486)
+                self.assertEqual(bounds["revenue_upper_bound_eur_per_year"],
+                                 sizing_bounds(legacy, v)["revenue_upper_bound_eur_per_year"])
+                d = [v[key]["value"] for key in VARIABLE_NAMES]
+                self.assertEqual(reconstruct_costs(cfg, d, np.zeros(8760)),
+                                 reconstruct_costs(legacy, d, np.zeros(8760)))
+
     def test_positive_quota_enters_native_sizing(self):
         variables = fixed_variables(10.)
         variables["Nwt"]["var_type"] = "design"
         with TemporaryDirectory() as tmp, patch("hydesign.sizing_flexible_datacenter._run_phase",
                 return_value={"termination_reason": "TIME_LIMIT"}) as search:
-            result = run_flexible_datacenter(variables=variables, wcr=.8, flexible_share=.3,
+            result = run_flexible_datacenter(variables=variables, flexible_share=.3,
                 delay_hours=23, flexible_target=.99, reliability_target=.999, hpp_sizing_output_dir=tmp)
             search.assert_called_once()
             self.assertEqual(search.call_args.args[0], "search")
             self.assertEqual(result["configuration"]["flexible_penalty_beta"], .10)
+            self.assertEqual(result["configuration"]["wcr"], 1.)
+            self.assertEqual(result["configuration"]["active_power_factor"], 1.)
             self.assertIsNone(result["best"])
             self.assertEqual(result["final_status"], "NO_VALIDATED_FEASIBLE_SOLUTION_FOUND")
+
+
+class TurbineCountTests(unittest.TestCase):
+    def setUp(self):
+        self.adapter = object.__new__(HPPFlexibleDatacenter)
+        variables = fixed_variables(16 / 1.15)
+        variables["Nwt"].update(var_type="design", limits=[5, 60])
+        variables["solar_MW [MW AC]"].update(var_type="design", limits=[50, 250])
+        self.adapter.variables = variables
+        self.adapter.prob = Mock()
+        self.adapter.sim_pars = {"pue": 1.15}
+        self.adapter.sizing, self.adapter.directory = True, None
+        self.adapter.bounds = {"rejection_score": -20.}
+        self.design = [variables[k]["value"] for k in VARIABLE_NAMES]
+
+    def test_native_scaling_round_trip_for_every_count(self):
+        counts = np.arange(5., 61.).reshape(-1, 1)
+        scaler = MinMaxScaler().fit(counts[[0, -1]])
+        restored = scaler.inverse_transform(scaler.transform(counts))
+        with patch.object(PhysicalModel, "evaluate") as physical:
+            for expected, raw in zip(counts[:, 0], restored[:, 0]):
+                with self.subTest(count=expected):
+                    self.design[3] = raw
+                    self.adapter.evaluate(*self.design)
+                    self.assertEqual(self.adapter.design[3], expected)
+                    physical.assert_called_with(*self.adapter.design[:-1])
+            self.assertEqual(physical.call_count, 56)
+
+    def test_absolute_tolerance_preserves_continuous_inputs(self):
+        with patch.object(PhysicalModel, "evaluate") as physical:
+            for raw in (24., 24.000000000000004, 59.00000000000001, 24.-9e-10, 5.-1e-14, 60.+1e-14):
+                for pv in (50., 123.00000000000001, 249.99999999999997, 250.):
+                    self.design[3], self.design[5] = raw, pv
+                    self.adapter.evaluate(*self.design)
+                    expected = self.design.copy()
+                    expected[3] = float(round(raw))
+                    self.assertEqual(self.adapter.design, expected)
+                    physical.assert_called_with(*expected[:-1])
+
+    def test_native_four_variable_doe_reaches_physics(self):
+        from hydesign import Parallel_EGO as ego
+
+        variables = self.adapter.variables
+        variables["b_P [MW]"].update(var_type="design", limits=[10, 80])
+        variables["b_E_h [h]"].update(var_type="design", limits=[1, 20])
+        active, fixed = ego.get_design_vars(variables)
+        inputs = dict(variables=variables, design_vars=active, fixed_vars=fixed, list_vars=VARIABLE_NAMES)
+        scaler = MinMaxScaler().fit(ego.get_xlimits(variables, active).T)
+        for seed in (0, 1, 2):
+            context = ego.get_mixint_context(variables, seed)
+            sample = ego.get_sampling(context, seed, criterion="maximin")
+            points = np.array(context.design_space.decode_values(sample(160)))
+            restored = scaler.inverse_transform(scaler.transform(points))
+            with patch.object(PhysicalModel, "evaluate") as physical:
+                for design in ego.expand_x_for_model_eval(restored, inputs):
+                    self.adapter.evaluate(*design)
+                np.testing.assert_array_equal([c.args[3] for c in physical.call_args_list],
+                                              points[:, active.index("Nwt")])
+
+    def test_rejects_fractional_nonfinite_and_out_of_domain_before_physics(self):
+        with TemporaryDirectory() as tmp, patch.object(PhysicalModel, "evaluate") as physical:
+            self.adapter.directory = Path(tmp)
+            invalid = (4., 61., 59.+2e-9, 24.-2e-9, 24.00001, 24.1, 24.5, np.nan, np.inf, -np.inf)
+            for raw in invalid:
+                self.design[3] = raw
+                self.assertEqual(self.adapter.evaluate(*self.design)[0], -20.)
+                self.assertFalse(self.adapter.record["physical_validation_passed"])
+            physical.assert_not_called()
+            records = [json.loads(p.read_bytes()) for p in Path(tmp).glob("*.json")]
+            self.assertEqual(len(records), len(invalid))
+            self.assertTrue(all(r["status"] == "NO_VALIDATED_DISPATCH" for r in records))
+            self.assertEqual(sum(r["design"][3] is None for r in records), 3)
 
 
 class SizingTests(unittest.TestCase):

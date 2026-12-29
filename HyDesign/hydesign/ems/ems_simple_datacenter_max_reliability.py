@@ -11,7 +11,7 @@ from docplex.mp.model import Model
 from docplex.mp.progress import ProgressListener
 
 from hydesign.openmdao_wrapper import ComponentWrapper
-from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch
+from hydesign.metrics_simple_datacenter import firm_load_metrics, validate_dispatch, validate_dc_options
 
 
 def validate_policy(dispatch_policy, reliability_target, battery_throughput_penalty_budget_mwh):
@@ -112,21 +112,25 @@ class _AvailabilityProgress(ProgressListener):
 def ems_cplex_constraints_simple_datacenter_max_reliability(
     mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
     battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
-    facility_load_mw, pue,
+    facility_load_mw, pue, *, wcr=1., active_power_factor=1.,
 ):
-    """Original balances/bounds plus failure indicators, without a failure cap."""
+    """Nameplate in facility MW. Demand in the builder is work scaled by PUE only."""
+    arrival_basis_mw = facility_load_mw * wcr  # nominal equivalent before the active factor
     variables = ems_cplex_constraints_simple_datacenter(
         mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
         battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
-        facility_load_mw, facility_load_mw, pue, reliability_target=0.0,
+        arrival_basis_mw, arrival_basis_mw, pue, reliability_target=0.0,
+        active_power_factor=active_power_factor,
     )
     renewable = np.asarray(wind_ts) + np.asarray(solar_ts)
     failed = mdl.binary_var_list(len(renewable), name="failed_hour")
     for t, indicator in enumerate(failed):
+        if wcr > 1:
+            variables["P_served_IT_t"][t].ub = facility_load_mw / pue
         mdl.add_constraint(pue * variables["P_unserved_IT_t"][t]
-                           <= facility_load_mw * indicator)
+                           <= arrival_basis_mw * indicator)
         # Same valid surplus fixing as the original EMS, no new physics.
-        if renewable[t] >= facility_load_mw + P_batt_MW / charge_efficiency:
+        if wcr <= 1 and renewable[t] >= active_power_factor * arrival_basis_mw + P_batt_MW / charge_efficiency:
             indicator.ub = 0
     variables["failed_hour"] = failed
     variables.pop("max_failed_hours")
@@ -280,6 +284,7 @@ def ems_cplex_simple_datacenter_max_reliability(
     facility_load_mw, pue, time_limit_seconds=600, threads=4,
     log_output=False, beta=0.25, kappa=0.10, epsilon_mw=1e-3,
     mip_relative_gap=1e-4, mip_absolute_gap=1e-6, random_seed=0,
+    *, wcr=1., active_power_factor=1., epsilon_work=None,
 ):
     """Return the original nine dispatch arrays plus status/metrics/certificate.
 
@@ -290,7 +295,8 @@ def ems_cplex_simple_datacenter_max_reliability(
     return dispatch_inflexible(wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
         battery_depth_of_discharge, charge_efficiency, battery_initial_soc, facility_load_mw,
         pue, time_limit_seconds, threads, log_output, beta, kappa, epsilon_mw,
-        mip_relative_gap, mip_absolute_gap, random_seed)
+        mip_relative_gap, mip_absolute_gap, random_seed,
+        wcr=wcr, active_power_factor=active_power_factor, epsilon_work=epsilon_work)
 
 
 def dispatch_inflexible(
@@ -299,16 +305,18 @@ def dispatch_inflexible(
     log_output=False, beta=.25, kappa=.10, epsilon_mw=.001, mip_relative_gap=1e-4,
     mip_absolute_gap=1e-6, random_seed=0, *, dispatch_policy="maximum_availability",
     reliability_target=None, battery_throughput_penalty_budget_mwh=.1,
+    wcr=1., active_power_factor=1., epsilon_work=None,
 ):
     """One solve per candidate. Both policies use the same physical model and extraction."""
     validate_policy(dispatch_policy, reliability_target, battery_throughput_penalty_budget_mwh)
+    validate_dc_options(wcr, active_power_factor, epsilon_work)
     if not np.isfinite(facility_load_mw) or facility_load_mw < 0:
         raise ValueError("Facility load must be finite and nonnegative")
     with Model(name="EMS_simple_datacenter_max_reliability") as mdl:
         variables = ems_cplex_constraints_simple_datacenter_max_reliability(
             mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
             battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
-            facility_load_mw, pue)
+            facility_load_mw, pue, wcr=wcr, active_power_factor=active_power_factor)
         if dispatch_policy == "maximum_availability":
             calibration = calibrate_penalties(np.asarray(wind_ts) + np.asarray(solar_ts),
                                               P_batt_MW, charge_efficiency, beta, kappa)
@@ -316,29 +324,32 @@ def dispatch_inflexible(
                 mdl, variables, calibration, time_limit_seconds, threads, log_output,
                 mip_relative_gap, mip_absolute_gap, random_seed)
         else:
-            sol, status = _solve_target_policy(mdl, variables, facility_load_mw, pue,
+            sol, status = _solve_target_policy(mdl, variables, facility_load_mw*wcr, pue,
                 P_batt_MW, charge_efficiency, reliability_target, battery_throughput_penalty_budget_mwh,
                 time_limit_seconds, threads, log_output, mip_absolute_gap, random_seed)
-        result = ems_cplex_results_simple_datacenter(sol, variables, status, pue)
+        result = ems_cplex_results_simple_datacenter(sol, variables, status, pue, active_power_factor)
     hpp, curt, net, soc, charge, discharge, served_it, unmet_it, unmet, status = result
     wind, pv = np.asarray(wind_ts), np.asarray(solar_ts)
     hourly = dict(wind_mw=wind, pv_mw=pv, renewable_available_mw=wind + pv,
                   charge_mw=charge, discharge_mw=discharge,
-                  firm_demand_it_mw=np.full(len(wind), facility_load_mw / pue),
+                  firm_demand_it_mw=np.full(len(wind), facility_load_mw*wcr / pue),
                   served_firm_it_mw=served_it, unserved_firm_it_mw=unmet_it,
-                  facility_load_mw=np.full(len(wind), facility_load_mw),
+                  facility_load_mw=np.full(len(wind), facility_load_mw*wcr*active_power_factor),
                   served_facility_mw=hpp, unserved_facility_mw=unmet,
                   curtailment_mw=curt)
     status["physical_validation"] = validate_dispatch(
         hourly, soc, status, P_batt_MW, E_batt_MWh, battery_depth_of_discharge,
-        charge_efficiency, battery_initial_soc, pue)
+        charge_efficiency, battery_initial_soc, pue, active_power_factor=active_power_factor)
     status["physically_validated"] = True
-    status["metrics"] = firm_load_metrics(unmet, epsilon_mw=epsilon_mw)
+    failures = unmet > epsilon_mw if epsilon_work is None else unmet_it > epsilon_work
+    status.update(wcr=wcr, active_power_factor=active_power_factor, epsilon_work=epsilon_work)
+    status["metrics"] = firm_load_metrics(unmet, unserved_work=unmet_it, epsilon_work=epsilon_work,
+        epsilon_mw=epsilon_mw if epsilon_work is None else epsilon_work*pue*active_power_factor)
     binary = np.asarray(status["failed_hour_binary"], dtype=bool)
-    if np.any(unmet > facility_load_mw * binary + 1e-5):
+    if np.any(unmet_it*pue > facility_load_mw*wcr * binary + 1e-5):
         raise ValueError("Failed-hour indicator permits an unreported shortfall")
-    status["binary_lolh_mismatch_hours"] = int(np.count_nonzero(binary != (unmet > epsilon_mw)))
-    status["tolerance_band_shortfall_hours"] = int(np.count_nonzero((unmet > 1e-7) & (unmet <= epsilon_mw)))
+    status["binary_lolh_mismatch_hours"] = int(np.count_nonzero(binary != failures))
+    status["tolerance_band_shortfall_hours"] = int(np.count_nonzero((unmet > 1e-7) & ~failures))
     status["delivered_energy_mwh"] = float(hpp.sum())
     status["curtailment_mwh"] = float(curt.sum())
     status["battery_throughput_mwh"] = float((charge + discharge).sum())
@@ -369,18 +380,17 @@ def dispatch_inflexible(
 def ems_cplex_constraints_simple_datacenter(
     mdl, wind_ts, solar_ts, P_batt_MW, E_batt_MWh,
     battery_depth_of_discharge, charge_efficiency, battery_initial_soc,
-    facility_load_mw, facility_load_upper_mw, pue, reliability_target, *, fixed_demand=True,
+    facility_load_mw, facility_load_upper_mw, pue, reliability_target, *, fixed_demand=True, active_power_factor=1.,
 ):
     """Shared hourly constraints for fixed and scheduled IT demand.
 
     With fixed_demand=False the caller supplies the processing and reliability
     constraints. Pass a zero target here to omit fixed-load failure binaries.
 
-    facility_load_mw may be a fixed number or a CPLEX variable supplied by the
-    sizing module. This function never creates or chooses plant/load capacities.
-    A failed-hour binary permits a shortfall; at most floor((1-R)*T) are allowed.
-    Success requires full supply exactly; the 1e-3 MW reporting tolerance absorbs
-    solver roundoff, rather than being an intentional service allowance.
+    The load arguments here carry PUE times computational rates before the
+    active factor. Fixed demand uses arrivals and scheduled demand uses the
+    processing limit. Exact-service binaries are independent of reporting.
+    The one-hour interval makes rate sums numerically equal to annual work.
     """
     wind = np.asarray(wind_ts, dtype=float)
     pv = np.asarray(solar_ts, dtype=float)
@@ -443,7 +453,7 @@ def ems_cplex_constraints_simple_datacenter(
             )
         mdl.add_constraint(
             renewable[t] + P_discharge[t]
-            == pue * P_served_IT_t[t] + P_charge[t] + P_curtailment_t[t]
+            == pue * active_power_factor * P_served_IT_t[t] + P_charge[t] + P_curtailment_t[t]
         )
         mdl.add_constraint(
             E_SOC_t[t + 1] == E_SOC_t[t]
@@ -455,7 +465,7 @@ def ems_cplex_constraints_simple_datacenter(
             )
             # If generation covers the largest load AND maximum charging, a
             # shortfall cannot help the battery or reliability and loses revenue.
-            if renewable[t] >= facility_load_upper_mw + P_batt_MW / charge_efficiency:
+            if renewable[t] >= active_power_factor * facility_load_upper_mw + P_batt_MW / charge_efficiency:
                 failed_hour[t].ub = 0
     if failed_hour:
         mdl.add_constraint(mdl.sum(failed_hour) <= max_failed_hours)
@@ -469,19 +479,19 @@ def ems_cplex_constraints_simple_datacenter(
         "E_SOC_t": E_SOC_t,
         "failed_hour": failed_hour,
         "max_failed_hours": max_failed_hours,
-        "delivered_energy_mwh": pue * mdl.sum(P_served_IT_t),
+        "delivered_energy_mwh": pue * active_power_factor * mdl.sum(P_served_IT_t),
         "battery_throughput_mwh": mdl.sum(P_charge + P_discharge),
     }
 
 
-def ems_cplex_results_simple_datacenter(sol, variables, solver_status, pue):
+def ems_cplex_results_simple_datacenter(sol, variables, solver_status, pue, active_power_factor=1.):
     """Extract arrays in the same order as the EMS compute/ComponentWrapper."""
     P_served_IT_ts = np.asarray(sol.get_values(variables["P_served_IT_t"]))
     P_unserved_IT_ts = np.asarray(sol.get_values(variables["P_unserved_IT_t"]))
     P_charge_ts = np.asarray(sol.get_values(variables["P_charge"]))
     P_discharge_ts = np.asarray(sol.get_values(variables["P_discharge"]))
     return (
-        pue * P_served_IT_ts,
+        pue * active_power_factor * P_served_IT_ts,
         np.asarray(sol.get_values(variables["P_curtailment_t"])),
         P_discharge_ts - P_charge_ts,
         np.asarray(sol.get_values(variables["E_SOC_t"])),
@@ -489,7 +499,7 @@ def ems_cplex_results_simple_datacenter(sol, variables, solver_status, pue):
         P_discharge_ts,
         P_served_IT_ts,
         P_unserved_IT_ts,
-        pue * P_unserved_IT_ts,
+        pue * active_power_factor * P_unserved_IT_ts,
         solver_status,
     )
 
@@ -498,11 +508,12 @@ class ems_simple_datacenter_max_reliability:
     def __init__(self, N_time, ems_type='cplex', time_limit_seconds=30, threads=1,
                  beta=.25, kappa=.10, epsilon_mw=.001, mip_relative_gap=1e-4,
                  random_seed=0, dispatch_policy="maximum_availability", reliability_target=None,
-                 battery_throughput_penalty_budget_mwh=.1):
+                 battery_throughput_penalty_budget_mwh=.1, wcr=1., active_power_factor=1., epsilon_work=None):
         if ems_type != 'cplex':
             raise ValueError('Only CPLEX is supported')
         self.N_time = int(N_time)
         self.options = dict(time_limit_seconds=time_limit_seconds, threads=threads,
+                            wcr=wcr, active_power_factor=active_power_factor, epsilon_work=epsilon_work,
                             beta=beta, kappa=kappa, epsilon_mw=epsilon_mw,
                             mip_relative_gap=mip_relative_gap, random_seed=random_seed)
         self.solver_status = None

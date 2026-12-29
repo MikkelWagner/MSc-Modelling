@@ -44,9 +44,12 @@ ems_threads: 1
 # 0.0001 or 0.001 are optional trade-offs, not degradation costs.
 # A zero IT revenue rate also makes the economic fluctuation penalty zero.
 battery_power_fluctuation_penalty: 0.0001
+# Nominal facility input = PUE * installed IT. Hourly demand is derived per candidate.
+# Revised notebooks set wcr=0.80 and active_power_factor=0.70. Both default to 1.
+# They also set epsilon_work=0.001/1.15 MW IT-equivalent, independent of PUE.
 facility_load_mw: 16.0
 pue: 1.15
-epsilon_mw: 0.001 # Failure threshold on unserved FACILITY power [MW]
+epsilon_mw: 0.001 # Legacy facility threshold [MW] when epsilon_work is absent
 reliability_target: 0.999 # hourly target; override with 0.999 for the 99.9% reference case
 ppa_price: 70.0 # Reporting only: EUR per delivered facility MWh; never an EMS objective
 
@@ -62,13 +65,15 @@ sizing_allow_time_limit_incumbent: true # Return verified feasible load + gap if
 # --------------------------------------------------------------------------------------------
 # Data-center economics -- aggregate Thijs-based assumptions for the with_dc_cost versions
 # --------------------------------------------------------------------------------------------
+# Nominal eight-L4 server scenario, about 1.5 kW and EUR 23,000 per server.
+# The rounded IT coefficient and every installed DC cost use nameplate IT.
 datacenter_facility_capex_per_mw_it: 9_600_000 # [EUR/MW_IT] Aggregate initial facility CAPEX
 datacenter_it_capex_per_mw_it: 15_330_000 # [EUR/MW_IT] Aggregate initial IT/server CAPEX
 datacenter_fixed_opex_per_mw_it_year: 250_000 # [EUR/(MW_IT*year)] Aggregate fixed annual OPEX
 datacenter_facility_lifetime_years: 25 # [years] Facility capital-recovery period, independent of N_life
 datacenter_it_lifetime_years: 5 # [years] Legacy CRF period and interval between lifetime-finance IT replacements
 datacenter_discount_rate: 0.075 # [-] Annual discount rate as a fraction (7.5%)
-datacenter_firm_revenue_per_mwh_it: 8_00 # [EUR/MWh_IT] Value of actually served firm IT workload, including partial supply
+datacenter_firm_revenue_per_mwh_it: 8_00 # [EUR/MWh IT-equivalent] Completed firm work, including partial service
 
 # --------------------------------------------------------------------------------------------
 # HPP economics -- copied from examples/Europe/hpp_pars.yml
